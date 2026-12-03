@@ -266,6 +266,30 @@ pub async fn check(
         });
     }
 
+    // --- 5. what shares a replaced container's network -----------------------------
+    // A LiveKit left in a recreated sidecar's namespace runs and answers nothing; no
+    // check above asks it.
+    for stranded in crate::netns::stranded(dir).await {
+        let detail = format!(
+            "in a replaced {}'s network: reachable by nothing; `konstruktor start` moves it",
+            stranded.owner
+        );
+        on_event(HealthEvent::Checked {
+            service: stranded.service.clone(),
+            healthy: false,
+            detail: detail.clone(),
+        });
+        results.push(ServiceHealth {
+            container_state: last.get(&stranded.service).and_then(|c| c.state.clone()),
+            service: stranded.service,
+            restarts_seen: false,
+            http_status: None,
+            url: None,
+            healthy: false,
+            detail,
+        });
+    }
+
     Ok(results)
 }
 

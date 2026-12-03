@@ -750,11 +750,28 @@ pub async fn restart_container(container_id: &str) -> Result<(), String> {
     )
     .await?;
 
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(failure(&output))
+    if !output.status.success() {
+        return Err(failure(&output));
     }
+    // A restarted mesh sidecar has a new namespace; what shares it stays in the old one.
+    let dir = engine
+        .async_command()
+        .args([
+            "inspect",
+            "--format",
+            "{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}",
+            container_id,
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|dir| !dir.is_empty());
+    if let Some(dir) = dir {
+        crate::netns::rejoin(std::path::Path::new(&dir), &|_| {}).await?;
+    }
+    Ok(())
 }
 
 /// A plain `Command` for the discovered engine — what every call site that shells out to

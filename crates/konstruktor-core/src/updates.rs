@@ -1879,6 +1879,12 @@ async fn apply_on(
         recreated.push(service.clone());
         recreated.extend(companions.iter().cloned());
     }
+    // A recreated sidecar (`--infra`) leaves the gateway and LiveKit in its old namespace.
+    recreated.extend(
+        crate::netns::rejoin(dir, &line)
+            .await
+            .map_err(UpdateError::Compose)?,
+    );
 
     // --- everything else that reads a file that changed -------------------------------
     // A running hub only: a stopped one reads its files when it is started. `up` creates

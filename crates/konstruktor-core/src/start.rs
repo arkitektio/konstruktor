@@ -14,6 +14,7 @@
 //!    the `up` below creates both afresh.
 //! 3. **`up`, without the reporter if its image cannot be had** — see
 //!    [`crate::compose::up_in`].
+//! 4. **What shares a recreated container's network**, moved into it ([`crate::netns`]).
 
 use std::path::Path;
 
@@ -28,7 +29,7 @@ use crate::updates::Guard;
 pub struct StartReport {
     /// Things worth telling the person, none of which stopped the start.
     pub warnings: Vec<String>,
-    /// The sidecar and gateway were recreated because the sidecar had lost a network.
+    /// The sidecar and its tenants were recreated because the sidecar had lost a network.
     pub repaired_mesh: bool,
     /// What compose wrote on stdout.
     pub output: String,
@@ -127,19 +128,22 @@ async fn start_with(
         }
         if let Some(stale) = sidecar_missing_a_network(dir, config).await {
             let line = format!(
-                "The mesh sidecar is missing a network ({stale}); recreating it and the gateway."
+                "The mesh sidecar is missing a network ({stale}); recreating it and what shares its network."
             );
             say(&line);
             report.warnings.push(line);
             let mesh = config.mesh.as_ref().expect("a sidecar implies a mesh");
-            let remove = vec![
-                "compose".to_string(),
-                "rm".to_string(),
-                "--stop".to_string(),
-                "--force".to_string(),
-                mesh.host.clone(),
-                config.gateway.host.clone(),
-            ];
+            let mut remove: Vec<String> = ["compose", "rm", "--stop", "--force"]
+                .map(String::from)
+                .into();
+            remove.push(mesh.host.clone());
+            remove.push(config.gateway.host.clone());
+            // LiveKit too: left running, it would keep the removed sidecar's namespace.
+            for (tenant, owner) in crate::netns::tenants(dir) {
+                if owner == mesh.host && !remove.contains(&tenant) {
+                    remove.push(tenant);
+                }
+            }
             compose::run_streamed(dir, remove, on_line)
                 .await
                 .map_err(StartError::Compose)?;
@@ -212,6 +216,18 @@ async fn start_with(
     report.output = compose::run_streamed(dir, args, on_line)
         .await
         .map_err(StartError::Compose)?;
+
+    // --- 4b. what shares a recreated container's network ---------------------------
+    // `up` may have recreated the sidecar; the gateway and LiveKit stay in its old namespace.
+    let moved = crate::netns::rejoin(dir, on_line)
+        .await
+        .map_err(StartError::Compose)?;
+    if !moved.is_empty() {
+        report.warnings.push(format!(
+            "Recreated {} in the mesh sidecar's current network.",
+            moved.join(", ")
+        ));
+    }
 
     // --- 5. the services whose config was rewritten under them ---------------------
     // The hub changed — a service came or went, an address moved — and a service's image

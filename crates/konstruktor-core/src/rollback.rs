@@ -324,6 +324,10 @@ pub async fn run(
                 .map_err(RollbackError::Compose)?;
         }
     }
+    // A sidecar that moved back leaves the gateway and LiveKit in its old namespace.
+    crate::netns::rejoin(dir, on_line)
+        .await
+        .map_err(RollbackError::Compose)?;
     // Files that went back changed more than images: a service they no longer name has to
     // go, one they name again has to start, and everything reads its config anew.
     if let (Some(_), Some(config)) = (&plan.files, &config) {
