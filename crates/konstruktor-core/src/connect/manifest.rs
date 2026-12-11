@@ -177,6 +177,9 @@ pub struct ServiceManifest {
     /// publishes it in the hub's trust bundle; the private half never leaves the instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge_key: Option<String>,
+    /// What users set in Lok for it; Lok resolves them when the instance asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<crate::contract::Setting>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,6 +546,7 @@ pub fn build_hub_request(config: &HubConfig, options: &HubManifestOptions) -> Hu
                         .instance_key_pair
                         .as_ref()
                         .and_then(crate::secrets::raw_public_key_b64),
+                    settings: said.needs.settings.clone(),
                 },
                 aliases,
             })
@@ -583,6 +587,7 @@ pub fn build_hub_request(config: &HubConfig, options: &HubManifestOptions) -> Hu
                 public_sources: Vec::new(),
                 // The store is not a service of the trust bundle: it signs nothing.
                 challenge_key: None,
+                settings: Vec::new(),
             },
             aliases,
         });
@@ -614,6 +619,7 @@ pub fn build_hub_request(config: &HubConfig, options: &HubManifestOptions) -> Hu
                 public_sources: Vec::new(),
                 // Not ours, and not in the trust bundle: it signs nothing.
                 challenge_key: None,
+                settings: Vec::new(),
             },
             aliases,
         });

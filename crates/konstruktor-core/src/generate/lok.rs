@@ -116,6 +116,7 @@ pub fn preconfigured_hub(
             public_sources: Vec::new(),
             // Lok is the issuer, not an instance of the trust bundle it publishes.
             challenge_key: None,
+            settings: Vec::new(),
         },
         aliases,
     });

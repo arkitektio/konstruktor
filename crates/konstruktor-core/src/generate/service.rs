@@ -94,6 +94,17 @@ fn jwks_at_base(url: &str) -> String {
 
 const JWKS_PATH: &str = ".well-known/jwks.json";
 
+/// Where Lok resolves a user's settings for an instance: the hub's own Lok through the
+/// gateway, else the coordination server's.
+fn service_settings_uri(config: &HubConfig) -> String {
+    let base = if config.running_lok().is_some() {
+        crate::hubhealth::GATEWAY_BASE.to_string()
+    } else {
+        crate::connect::wellknown::base_url(&config.coord_server)
+    };
+    format!("{base}/lok/f/servicesettings/")
+}
+
 /// Where a service finds one of its secrets inside its container. See
 /// [`crate::generate::compose`], which mounts `secrets/<host>.<name>` there.
 pub fn secret_path(service: &ServiceBlock, name: &str) -> String {
@@ -345,6 +356,10 @@ pub(crate) fn hub_blocks(config: &HubConfig, id: ServiceId, issued: &IssuedIdent
         let mut instance = vec![("private_key", s(&pair.private_key))];
         if let Some(bundle) = inline_trust_bundle(config) {
             instance.push(("trust", map(vec![("jwks", bundle)])));
+        }
+        // Only to a service that declared settings: an older one refuses the unknown key.
+        if service.takes_settings {
+            instance.push(("settings_uri", s(&service_settings_uri(config))));
         }
         pairs.push(("instance", map(instance)));
     }

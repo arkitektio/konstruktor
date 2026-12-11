@@ -312,6 +312,9 @@ pub struct ServiceBlock {
     /// mailbox unreadable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, String>,
+    /// Whether its image declared settings: it is then told where Lok resolves them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub takes_settings: bool,
 
     // What this build wires for one service in particular, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,6 +448,7 @@ impl ServiceBlock {
                 .entry(name.clone())
                 .or_insert_with(crate::secrets::generate_fernet_key);
         }
+        self.takes_settings = !needs.settings.is_empty();
         *self != before
     }
 }
@@ -2085,6 +2089,7 @@ fn build_service_block(id: ServiceId, mount_github: bool) -> ServiceBlock {
         buckets: Buckets::default(),
         instance_key_pair: None,
         secrets: BTreeMap::new(),
+        takes_settings: false,
         ollama_config: None,
         ensured_repositories: None,
         provenance_issuer: None,

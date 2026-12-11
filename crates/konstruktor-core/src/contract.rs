@@ -101,6 +101,26 @@ pub struct Needs {
     /// as a file only it can read.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// What each user sets in Lok for it (an API key), resolved per request with its key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<Setting>,
+}
+
+/// A value a service needs per user, set in Lok; passed to Lok as the image says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    pub key: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub default: Option<String>,
 }
 
 fn yes() -> bool {
@@ -125,6 +145,7 @@ impl Default for Needs {
             admin: true,
             peers: Vec::new(),
             secrets: Vec::new(),
+            settings: Vec::new(),
         }
     }
 }
