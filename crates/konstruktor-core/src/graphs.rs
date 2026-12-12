@@ -41,17 +41,75 @@ pub async fn move_to_graph_server(
                 continue;
             }
             say(format!("Moving {database} to the graph server"));
-            move_one(dir, config, &block.host, database, say).await?;
+            copy_one(dir, config, &block.host, database, false, say).await?;
+            drop_on_main(dir, config, database, say).await?;
         }
     }
     Ok(())
 }
 
-async fn move_one(
+/// An update's half of the move: copies each `(service, database)` the main server holds
+/// onto the graph server, which it starts, and keeps the main server's copy, which the
+/// hub's old files still use: [`drop_on_main`] once the update cannot go back. The main
+/// server's copy is the one the hub ran on, so a graph server copy an undone update left
+/// is replaced.
+pub async fn copy_to_graph_server(
+    dir: &Path,
+    config: &HubConfig,
+    databases: &[(String, String)],
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Vec<String>, String> {
+    let user = &config.db.postgres_user;
+    let mut copied = Vec::new();
+    for (service, database) in databases {
+        let exists = format!("SELECT 1 FROM pg_database WHERE datname = '{database}'");
+        if psql_on(dir, DB_COMPOSE_SERVICE, user, "postgres", &exists).await? != "1" {
+            continue;
+        }
+        if copied.is_empty() {
+            let server = GRAPH_DB_COMPOSE_SERVICE;
+            compose(dir, &["up", "-d", "--no-deps", server], None).await?;
+            let graph = config.running_graph_db().unwrap_or(&config.db);
+            crate::backup::wait_for_server(dir, server, &graph.postgres_user, "database", &|_| {})
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        say(format!("Copying {database} to the graph server"));
+        copy_one(dir, config, service, database, true, say).await?;
+        copied.push(database.clone());
+    }
+    Ok(copied)
+}
+
+/// Drops the main server's copy of a database the graph server now holds.
+pub async fn drop_on_main(
+    dir: &Path,
+    config: &HubConfig,
+    database: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<(), String> {
+    let drop = format!("DROP DATABASE {database} WITH (FORCE)");
+    psql_on(
+        dir,
+        DB_COMPOSE_SERVICE,
+        &config.db.postgres_user,
+        "postgres",
+        &drop,
+    )
+    .await?;
+    say(format!("Moved {database} to the graph server"));
+    Ok(())
+}
+
+/// Copies `database` from the main server onto the graph server, as many tables on both
+/// or an error. A graph server copy that holds tables is refused, or with `replace`
+/// dropped first.
+async fn copy_one(
     dir: &Path,
     config: &HubConfig,
     service: &str,
     database: &str,
+    replace: bool,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<(), String> {
     let user = &config.db.postgres_user;
@@ -60,11 +118,18 @@ async fn move_one(
         .await
         .map_err(|e| e.to_string())?;
     let held = psql_on(dir, GRAPH_DB_COMPOSE_SERVICE, user, database, TABLES).await?;
-    if held != "0" {
+    if held != "0" && !replace {
         return Err(format!(
             "{database} is on both the main server and the graph server, and the graph \
              server's copy holds {held} tables: move it by hand"
         ));
+    }
+    if held != "0" {
+        let drop = format!("DROP DATABASE {database} WITH (FORCE)");
+        psql_on(dir, GRAPH_DB_COMPOSE_SERVICE, user, "postgres", &drop).await?;
+        crate::services::ensure_database(dir, config, database, &line)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     // Nothing writes while it is copied.
@@ -120,16 +185,8 @@ async fn move_one(
              after the move; the main server's copy is kept"
         ));
     }
-    psql_on(
-        dir,
-        DB_COMPOSE_SERVICE,
-        user,
-        "postgres",
-        &format!("DROP DATABASE {database} WITH (FORCE)"),
-    )
-    .await?;
     say(format!(
-        "Moved {database} ({moved} tables) to the graph server"
+        "Copied {database} ({moved} tables) to the graph server"
     ));
     Ok(())
 }

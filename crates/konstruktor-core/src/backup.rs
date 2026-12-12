@@ -876,7 +876,8 @@ pub(crate) async fn wait_for_database(
     .await
 }
 
-/// Waits until the Postgres of compose service `server` accepts connections.
+/// Waits until the Postgres of compose service `server` accepts connections over TCP: a new
+/// cluster's init answers on its socket, then restarts the server.
 pub(crate) async fn wait_for_server(
     dir: &Path,
     server: &str,
@@ -888,7 +889,17 @@ pub(crate) async fn wait_for_server(
     let mut reported = false;
     loop {
         let ready = engine()
-            .args(["compose", "exec", "-T", server, "pg_isready", "-U", user])
+            .args([
+                "compose",
+                "exec",
+                "-T",
+                server,
+                "pg_isready",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                user,
+            ])
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

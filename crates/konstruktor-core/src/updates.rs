@@ -1663,6 +1663,7 @@ async fn apply_on(
 
     // --- what the new releases are provided ---------------------------------------------
     // Into the profile that is about to be written; created further down, once it is.
+    let before_provided = config.clone();
     let provided = match crate::services::provide_declared(&mut config, &newly_said) {
         Ok(provided) => provided,
         Err(error) => {
@@ -1684,6 +1685,26 @@ async fn apply_on(
             ));
         }
     }
+
+    // Databases a new release keeps on the graph server, which the hub's files had on the
+    // main one (a hub from before the graph server): copied there before the migrations.
+    let to_graph: Vec<(String, String)> = config
+        .enabled_services()
+        .into_iter()
+        .flat_map(|id| {
+            let block = config.service(id);
+            block
+                .graph_databases
+                .iter()
+                .filter_map(|name| block.database(name))
+                .filter(|database| {
+                    before_provided.database_server_of(database)
+                        != crate::config::hub::GRAPH_DB_COMPOSE_SERVICE
+                })
+                .map(|database| (block.host.clone(), database.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
 
     // --- the builds --------------------------------------------------------------------
     // What moves is pinned to what its channel resolves to now. Whatever else has no build
@@ -1812,6 +1833,12 @@ async fn apply_on(
         }
         preparing.push(service.clone());
     }
+    for (service, _) in &to_graph {
+        if !preparing.contains(service) {
+            preparing.push(service.clone());
+        }
+    }
+    let mut copied: Vec<String> = Vec::new();
     if !preparing.is_empty() {
         let is_up = |name: String| async move {
             crate::engine_probe::engine()
@@ -1884,6 +1911,23 @@ async fn apply_on(
                 return Err(UpdateError::Compose(error));
             }
         }
+        if !to_graph.is_empty() {
+            let say = |line: String| step(line);
+            match crate::graphs::copy_to_graph_server(dir, &config, &to_graph, &say).await {
+                Ok(done) => copied = done,
+                Err(error) => {
+                    undo(
+                        "A database could not be copied to the graph server".into(),
+                        stopped,
+                    )
+                    .await;
+                    return Err(UpdateError::Migration(format!(
+                        "the update was stopped before anything was replaced: {error}. The \
+                         main server still holds every database."
+                    )));
+                }
+            }
+        }
         let undone = "This hub runs the builds it ran, on the files it had. What was done to \
                       the database before the failure is not undone — a migration is applied \
                       whole or not at all, the ones before it stay — and the data as it was \
@@ -1917,7 +1961,10 @@ async fn apply_on(
             crate::contract::prepared_for_its_build(dir, &config, service).await;
         }
         if !database_was_up {
-            let database = [DB_COMPOSE_SERVICE.to_string()];
+            let mut database = vec![DB_COMPOSE_SERVICE.to_string()];
+            if !copied.is_empty() {
+                database.push(crate::config::hub::GRAPH_DB_COMPOSE_SERVICE.to_string());
+            }
             let _ = crate::compose::run_streamed(dir, compose("stop", &database), &line).await;
         }
     }
@@ -1926,6 +1973,15 @@ async fn apply_on(
     // From here there is no going back to the old files: what the move still has to run
     // afterwards is owed until it has.
     crate::migrate::begin(dir, &pending).map_err(crate::profile::ProfileError::Io)?;
+    for database in &copied {
+        let say = |line: String| step(line);
+        if let Err(error) = crate::graphs::drop_on_main(dir, &config, database, &say).await {
+            warn(format!(
+                "{database} is on the graph server now, but its old copy on the main server \
+                 could not be dropped ({error}): drop it by hand before the hub starts again"
+            ));
+        }
+    }
     let mut recreated: Vec<String> = Vec::new();
     for (service, companions) in &moving {
         step(format!("Updating {service}"));
