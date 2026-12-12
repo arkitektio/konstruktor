@@ -2274,8 +2274,12 @@ pub const DB_IMAGE: &str = "jhnnsrs/daten:latest";
 pub const GATEWAY_IMAGE: &str = "caddy:2.11.4";
 /// Redis 8.10.1.
 pub const REDIS_IMAGE: &str = "redis:8.10.1";
-/// The S3 server. See [`MinioBlock`].
-pub const STORAGE_IMAGE: &str = "rustfs/rustfs:latest";
+/// The S3 server: RustFS, as `jhnnsrs/lager` pins it. A major of its own, which moves only
+/// when the data has to. See [`MinioBlock`].
+pub const STORAGE_IMAGE: &str = "jhnnsrs/lager:1";
+
+/// Images replaced by one of the hub's own: a hub still on one is offered the replacement.
+pub const REPLACED_IMAGES: [(&str, &str); 1] = [("rustfs/rustfs", STORAGE_IMAGE)];
 /// The run-once container that creates the buckets and the services' user in RustFS.
 pub const STORAGE_INIT_IMAGE: &str = "jhnnsrs/init:latest";
 

@@ -293,18 +293,19 @@ fn a_skipped_answer_becomes_null_not_an_empty_string() {
     assert_eq!(config.global_description, None);
 }
 
-/// Every image the arkitekt project publishes follows `latest`, and so does RustFS: a hub
-/// is created on what was released last. The database major moving under a running hub
-/// is `updates::guard`'s to catch, not a pin's. Caddy and Redis keep their exact version
-/// tags — third-party images whose `latest` nobody here releases.
+/// Every image the arkitekt project publishes follows `latest`: a hub is created on what
+/// was released last. The database major moving under a running hub is `updates::guard`'s
+/// to catch, not a pin's. RustFS follows a major of `jhnnsrs/lager`, which moves only when
+/// its data has to. Caddy and Redis keep their exact version tags — third-party images
+/// whose `latest` nobody here releases.
 #[test]
 fn the_infrastructure_follows_latest_except_the_third_party_pins() {
     let config = built();
     let tag = |image: &str| konstruktor_core::status::image_tag(image);
+    assert_eq!(config.minio.image, "jhnnsrs/lager:1");
 
     for (service, image) in [
         ("db", config.db.image.clone()),
-        ("rustfs", config.minio.image.clone()),
         ("rustfs_init", config.minio.init_container_image.clone()),
     ] {
         assert_eq!(

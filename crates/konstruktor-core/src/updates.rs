@@ -395,6 +395,20 @@ pub struct Advance {
 pub async fn advance_for(service: &str, image: &str) -> Option<Advance> {
     let bare = image.split('@').next().unwrap_or(image);
     let (repository, tag) = bare.rsplit_once(':')?;
+    if let Some((_, to)) = crate::config::hub::REPLACED_IMAGES
+        .iter()
+        .find(|(replaced, _)| *replaced == repository)
+    {
+        return Some(Advance {
+            service: service.to_string(),
+            from: image.to_string(),
+            to: to.to_string(),
+        });
+    }
+    // A major is a channel: it follows itself, and is not pinned to a version of it.
+    if tag.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
     let available = tags(bare).await.ok()?;
     let newer = newer_version_tag(tag, &available)?;
     Some(Advance {
@@ -2127,6 +2141,16 @@ mod tests {
     }
 
     /// The reporter follows `latest` and holds no data; it moves with the services.
+    /// Upstream RustFS is replaced by `jhnnsrs/lager`, whose major is then followed as is.
+    #[tokio::test]
+    async fn upstream_rustfs_moves_to_lager_and_lager_stays_on_its_major() {
+        let advance = advance_for("rustfs", "rustfs/rustfs:latest@sha256:abc")
+            .await
+            .expect("offered");
+        assert_eq!(advance.to, "jhnnsrs/lager:1");
+        assert_eq!(advance_for("rustfs", "jhnnsrs/lager:1").await, None);
+    }
+
     #[test]
     fn a_prerelease_cluster_opens_only_on_its_own_build() {
         assert!(prerelease_move("19~beta3-1.pgdg13+1", "19.0-2.pgdg13+1"));
