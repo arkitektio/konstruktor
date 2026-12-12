@@ -165,6 +165,7 @@ pub fn of(dir: &Path, kind: DeploymentKind, config: Option<&HubConfig>) -> Owned
                 format!("{state}.partial"),
                 crate::config::mesh::MESH_ENV_FILE.to_string(),
                 TAKEN_FILE.to_string(),
+                crate::schedule::SERVE_LOCK_FILENAME.to_string(),
             ]);
             // A public site's certificate, copied in from where it lies rather than
             // generated — and what a copy that was cut short left.

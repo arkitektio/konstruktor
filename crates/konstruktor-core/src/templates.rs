@@ -29,8 +29,7 @@ pub fn templates() -> Vec<Template> {
         Template {
             id: DEFAULT,
             name: "Default",
-            description:
-                "A lab hub: images, workflows, apps, a knowledge graph and language models",
+            description: "A lab hub: images, workflows, apps and language models",
             // The catalog's own pre-ticks, so the two cannot drift.
             services: catalog::default_services(),
         },
