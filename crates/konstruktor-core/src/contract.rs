@@ -1635,7 +1635,12 @@ mod tests {
     /// a hooked service where the agents' endpoint is.
     #[test]
     fn the_hub_tells_each_service_about_itself_and_the_others() {
-        let mut config = build_hub_config(&HubConfigOptions::default());
+        let mut services = crate::catalog::default_services();
+        services.push(ServiceId::Kraph);
+        let mut config = build_hub_config(&HubConfigOptions {
+            services: Some(services),
+            ..HubConfigOptions::default()
+        });
         config.provide(&crate::support::said());
         let described = BTreeMap::from([(
             "kraph".to_string(),

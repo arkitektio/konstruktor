@@ -980,9 +980,12 @@ mod tests {
     use crate::support;
 
     /// A hub with the services the wizard pre-ticks, each provided what it asked for.
+    /// The default hub, with Kraph switched on: these tests take it out again.
     fn hub() -> HubConfig {
+        let mut services = crate::catalog::default_services();
+        services.push(ServiceId::Kraph);
         support::hub(&HubConfigOptions {
-            services: Some(crate::catalog::default_services()),
+            services: Some(services),
             ..Default::default()
         })
     }

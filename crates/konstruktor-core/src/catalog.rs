@@ -234,7 +234,8 @@ const KNOWN: [Known; 12] = [
         purpose: "The graph that ties the rest together: which sample an image came \
                   from, which experiment it belonged to, what was measured. For \
                   asking questions that span more than one dataset.",
-        default: true,
+        // Off by default: it alone needs the 19beta3 graph server.
+        default: false,
         experimental: false,
         image: "jhnnsrs/kraph:3",
     },
@@ -454,13 +455,10 @@ mod tests {
     #[test]
     fn the_defaults_are_what_the_wizard_pre_ticks() {
         let names: Vec<&str> = default_services().iter().map(|id| id.as_str()).collect();
-        assert_eq!(
-            names,
-            ["rekuest", "mikro", "fluss", "kabinet", "kraph", "alpaka"]
-        );
+        assert_eq!(names, ["rekuest", "mikro", "fluss", "kabinet", "alpaka"]);
     }
 
-    /// Elektro is the one stable service left off on purpose. Pinned so it does not change
+    /// Elektro is left off on purpose. Pinned so it does not change
     /// by accident.
     #[test]
     fn elektro_is_offered_but_not_pre_ticked() {

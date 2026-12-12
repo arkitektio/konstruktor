@@ -750,14 +750,14 @@ async fn adding_bank_emits_it_and_keeps_every_existing_secret() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Taking Kraph out drops its container and route, but its database stays in the init
+/// Taking Kabinet out drops its container and route, but its database stays in the init
 /// list and its buckets in the manifest: the data is kept, not orphaned.
 #[tokio::test]
 async fn removing_a_service_drops_its_container_but_keeps_its_data() {
     let dir = a_hub();
     let server = coordination_server(accepted(json!({}))).await;
     connect(
-        &with_change(&dir, &server, &[], &[ServiceId::Kraph]),
+        &with_change(&dir, &server, &[], &[ServiceId::Kabinet]),
         &CancellationToken::new(),
         &|_| {},
     )
@@ -765,22 +765,22 @@ async fn removing_a_service_drops_its_container_but_keeps_its_data() {
     .expect("the change is accepted");
 
     let services = compose_services(&dir);
-    assert!(!services.contains(&"kraph".to_string()), "{services:?}");
+    assert!(!services.contains(&"kabinet".to_string()), "{services:?}");
     assert!(services.contains(&"mikro".to_string()));
-    assert!(init_databases(&dir).contains(&"kraph_main".to_string()));
-    assert!(bucket_manifest(&dir).contains("kraphzarr"));
+    assert!(init_databases(&dir).contains(&"kabinet_main".to_string()));
+    assert!(bucket_manifest(&dir).contains("kabinetmedia"));
     let caddyfile = std::fs::read_to_string(dir.join("configs/Caddyfile")).unwrap();
-    assert!(!caddyfile.contains("/kraph"), "kraph is still routed");
+    assert!(!caddyfile.contains("/kabinet"), "kabinet is still routed");
 
     let config = profile::read_profile(&dir).unwrap().config;
     assert!(
         !config
-            .service(konstruktor_core::catalog::ServiceId::Kraph)
+            .service(konstruktor_core::catalog::ServiceId::Kabinet)
             .enabled
     );
     assert!(
         config
-            .service(konstruktor_core::catalog::ServiceId::Kraph)
+            .service(konstruktor_core::catalog::ServiceId::Kabinet)
             .retained
     );
 
