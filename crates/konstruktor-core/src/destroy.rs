@@ -240,7 +240,7 @@ pub fn plan(record: &DeploymentRecord) -> Result<(PathBuf, DeletionPlan), Delete
 ///
 /// Blocking, and its output is kept: it is the only thing that explains a failure, and a
 /// failure here stops the delete.
-fn compose_down(dir: &Path) -> Result<(), DeleteError> {
+fn compose_down(dir: &Path, config: Option<&HubConfig>) -> Result<(), DeleteError> {
     // The apps the plugin engine started first: they are no part of the compose project,
     // and the hub's network cannot go while they are on it.
     crate::docker::remove_plugin_containers(dir).map_err(DeleteError::ComposeFailed)?;
@@ -259,6 +259,24 @@ fn compose_down(dir: &Path) -> Result<(), DeleteError> {
         } else {
             detail.to_string()
         }));
+    }
+    // `down --volumes` takes only the volumes a service mounts: not a retired cluster's.
+    let project = compose::project_name(&dir.to_string_lossy());
+    for retired in config
+        .into_iter()
+        .flat_map(|config| &config.db.retired)
+        .filter(|r| !r.contains('/'))
+    {
+        let volume = format!("{project}_{retired}");
+        let output = crate::docker::command()
+            .args(["volume", "rm", &volume])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| DeleteError::ComposeFailed(format!("Could not run docker: {e}")))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() && !stderr.contains("no such volume") {
+            return Err(DeleteError::ComposeFailed(stderr.trim().to_string()));
+        }
     }
     Ok(())
 }
@@ -335,7 +353,7 @@ pub async fn delete(id: &str, server: ServerSide) -> Result<Deletion, DeleteErro
     // Blocking, both of them, and long: a dev hub's checkouts take a while to remove.
     let removed = dir.clone();
     let cleared = tokio::task::spawn_blocking(move || {
-        compose_down(&removed).map_err(|error| match (outcome, error) {
+        compose_down(&removed, config.as_ref()).map_err(|error| match (outcome, error) {
             (
                 ServerOutcome::Removed | ServerOutcome::AlreadyGone,
                 DeleteError::ComposeFailed(detail),
@@ -438,7 +456,7 @@ pub fn purge_data(id: &str) -> Result<DataPurge, DeleteError> {
 
     let skipped = reclaim::data_dirs(&dir, &config).skipped;
 
-    compose_down(&dir)?;
+    compose_down(&dir, Some(&config))?;
 
     let (removed, failures) = purge_dirs(&dir, &config);
     if !failures.is_empty() {

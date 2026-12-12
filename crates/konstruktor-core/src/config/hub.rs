@@ -578,9 +578,21 @@ pub struct DbBlock {
     pub postgres_password: String,
     pub postgres_user: String,
     pub volume_name: String,
+    /// Clusters `konstruktor move-database` moved off: volume names, or mounts. Kept as
+    /// the way back, and removed with the hub.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<String>,
 }
 
 impl DbBlock {
+    /// Where the cluster lives: the mount, else the named volume.
+    pub fn data(&self) -> &str {
+        match self.mount.as_deref().map(str::trim) {
+            Some(mount) if !mount.is_empty() => mount,
+            _ => &self.volume_name,
+        }
+    }
+
     /// The graph server beside this one: its own image and data, the same credentials.
     pub fn graph_server(&self) -> DbBlock {
         DbBlock {
@@ -588,6 +600,7 @@ impl DbBlock {
             image: GRAPH_DB_IMAGE.into(),
             mount: self.mount.as_ref().map(|_| "./db_graphs_data".into()),
             volume_name: "db_graphs_data".into(),
+            retired: Vec::new(),
             ..self.clone()
         }
     }
@@ -2582,6 +2595,7 @@ pub fn build_hub_config(options: &HubConfigOptions) -> HubConfig {
             postgres_password: generate_alpha_numeric_string(40),
             postgres_user: generate_name(),
             volume_name: "db_data".into(),
+            retired: Vec::new(),
         },
         default_service_grace_period_seconds: 2,
         device_id: Some(options.device_id.clone()),

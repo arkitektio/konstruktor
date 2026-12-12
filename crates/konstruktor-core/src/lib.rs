@@ -9,6 +9,7 @@ pub mod contract;
 pub mod coord;
 pub mod create;
 pub mod credentials;
+pub mod database_move;
 pub mod defaults;
 pub mod deregister;
 pub mod destroy;

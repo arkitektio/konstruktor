@@ -939,7 +939,7 @@ async fn replay_dump(
     .await
 }
 
-async fn replay_on(
+pub(crate) async fn replay_on(
     dir: &Path,
     server: &str,
     user: &str,

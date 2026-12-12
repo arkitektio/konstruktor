@@ -619,9 +619,8 @@ pub async fn guard_on(
                         "the database image runs Postgres {next}, and this hub's data was \
                          written by Postgres {running}. A prerelease's cluster opens only on \
                          its own build, so recreating `{service}` would leave it \
-                         crash-looping. Back the hub up (`konstruktor backup`), create a new \
-                         hub on the new image, and replay the dump into it \
-                         (`konstruktor restore`)."
+                         crash-looping. `konstruktor update --infra --move-database` moves \
+                         it, keeping the old cluster."
                     ))
                 }
                 (Some(_), Some(_)) => Guard::Clear,
@@ -637,8 +636,8 @@ pub async fn guard_on(
         crate::backup::MajorMove::Across { data, server } => Guard::Refuse(format!(
             "the database image is now Postgres {server}, and this hub's data was written \
              by Postgres {data}. Postgres will not open a cluster from another major, so \
-             recreating `{service}` would leave it crash-looping. Moving majors is a \
-             migration: back the hub up, then restore the dump into the new version."
+             recreating `{service}` would leave it crash-looping. `konstruktor \
+             update --infra --move-database` moves it, keeping the old cluster."
         )),
         crate::backup::MajorMove::Unknown => Guard::Warn(
             "the Postgres major on one of the two sides could not be read — this hub's own \
@@ -651,7 +650,7 @@ pub async fn guard_on(
 
 /// The Postgres version (`PG_VERSION`) of the image compose service `service` was created
 /// from, when its container exists.
-async fn deployed_pg_version(dir: &std::path::Path, service: &str) -> Option<String> {
+pub(crate) async fn deployed_pg_version(dir: &std::path::Path, service: &str) -> Option<String> {
     let output = crate::engine_probe::engine()
         .async_command()
         .args(["compose", "ps", "-a", "-q", service])

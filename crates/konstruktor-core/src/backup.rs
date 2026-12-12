@@ -936,7 +936,7 @@ async fn dump_database(
     .await
 }
 
-async fn dump_server(
+pub(crate) async fn dump_server(
     dir: &Path,
     server: &str,
     user: &str,

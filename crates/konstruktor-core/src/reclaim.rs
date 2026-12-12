@@ -189,6 +189,7 @@ pub fn data_dirs(dir: &Path, config: &HubConfig) -> DataDirs {
     let mut found = DataDirs::default();
 
     let graph = config.graph_db.as_ref().and_then(|g| g.mount.as_deref());
+    let retired = config.db.retired.iter().filter(|r| r.contains('/'));
     for mount in [
         config.db.mount.as_deref(),
         graph,
@@ -196,6 +197,7 @@ pub fn data_dirs(dir: &Path, config: &HubConfig) -> DataDirs {
     ]
     .into_iter()
     .flatten()
+    .chain(retired.map(String::as_str))
     {
         match resolve_mount(dir, mount) {
             Ok(Some(path)) => found.removable.push(path),

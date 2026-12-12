@@ -54,7 +54,11 @@ const MARKERS: &[&str] = &[
 const TAKEN_FILE: &str = "secrets/mandate-keys-taken.json";
 
 /// The folders that are Konstruktor's own by name, whatever kind of deployment this is.
-const TREES: &[&str] = &[".konstruktor", crate::deregister::RESCUE_DIR];
+const TREES: &[&str] = &[
+    ".konstruktor",
+    crate::deregister::RESCUE_DIR,
+    crate::database_move::DUMPS_FOLDER,
+];
 
 /// What a delete removes from one deployment folder.
 #[derive(Debug, Clone, Default)]

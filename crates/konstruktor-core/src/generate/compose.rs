@@ -1117,6 +1117,10 @@ pub fn build_compose(
     if non_empty(config.db.mount.as_deref()).is_none() {
         insert(&mut volumes, &config.db.volume_name, empty_map());
     }
+    // A cluster moved off stays declared: the way back, and gone with the hub's volumes.
+    for retired in config.db.retired.iter().filter(|r| !r.contains('/')) {
+        insert(&mut volumes, retired, empty_map());
+    }
     // Declared while the profile holds one, running or not: it may still hold rows.
     if let Some(graph) = &config.graph_db {
         if non_empty(graph.mount.as_deref()).is_none() {

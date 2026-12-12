@@ -104,6 +104,7 @@ Change an engine or an app:
 Back up a hub:
   backup           Back up its database and object storage into a folder
   restore          Restore a backup into it
+  move-database    Move its database onto a newer Postgres, keeping the old one
 
 Troubleshoot:
   doctor           Check whether Docker is ready, and optionally fix it
@@ -265,6 +266,9 @@ enum Command {
     Backup(manage::BackupArgs),
     /// Restore a backup into a hub, then check that its services still answer.
     Restore(manage::RestoreArgs),
+    /// Move a hub's database onto a Postgres that cannot open its cluster: another major,
+    /// or a prerelease's release. The old cluster is kept.
+    MoveDatabase(manage::MoveDatabaseArgs),
 
     // --- troubleshoot ------------------------------------------------------------
     /// Check whether Docker is ready, and optionally fix it.
@@ -497,6 +501,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Report(args) => manage::report(args).await,
         Command::Backup(args) => manage::backup(args).await,
         Command::Restore(args) => manage::restore(args).await,
+        Command::MoveDatabase(args) => manage::move_database(args).await,
         Command::HubReport(args) => hub_report(args).await,
         Command::Check(target) => manage::gateway(&target, json).await,
         Command::Compose(command) => compose_cmd::run(command).await,

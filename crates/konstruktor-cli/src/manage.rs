@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
+use konstruktor_core::config::hub::DB_COMPOSE_SERVICE;
 use konstruktor_core::{compose, create, docker, git, profile, registry, status};
 use tokio_util::sync::CancellationToken;
 
@@ -1584,6 +1585,77 @@ pub async fn restore(args: RestoreArgs) -> Result<()> {
     }
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct MoveDatabaseArgs {
+    #[command(flatten)]
+    pub target: Target,
+    /// Answer yes to every confirmation. Required when this is not a terminal.
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
+/// `konstruktor move-database`: onto a Postgres that cannot open the cluster as it is.
+pub async fn move_database(args: MoveDatabaseArgs) -> Result<()> {
+    let dir = args.target.resolve()?;
+    move_database_in(&dir, args.yes).await
+}
+
+async fn move_database_in(dir: &std::path::Path, yes: bool) -> Result<()> {
+    use konstruktor_core::database_move::{self, MoveEvent};
+
+    let dir = dir.to_path_buf();
+    let say = |event: MoveEvent| match event {
+        MoveEvent::Step(title) => {
+            ui::say("");
+            ui::step(&title);
+        }
+        MoveEvent::Line(line) => ui::say(&ui::dim(&format!("  {line}"))),
+        MoveEvent::Warning(message) => ui::warn(&message),
+    };
+    let plan = database_move::plan(&dir, &say).await?;
+
+    ui::say("");
+    ui::table(&[
+        ("postgres".into(), format!("{}  →  {}", plan.from, plan.to)),
+        ("image".into(), plan.image.clone()),
+        (
+            "data".into(),
+            format!(
+                "{}  →  {}  (the old one is kept)",
+                plan.data_from, plan.data_to
+            ),
+        ),
+    ]);
+    ui::say("");
+    if !yes {
+        if !ui::is_interactive() {
+            bail!("this stops the hub while its database moves; pass -y to confirm without a terminal");
+        }
+        let ok = inquire::Confirm::new("Stop the hub and move its database?")
+            .with_default(false)
+            .prompt()?;
+        if !ok {
+            bail!("cancelled");
+        }
+    }
+
+    let report = database_move::run(&dir, &plan, &say).await?;
+    ui::say("");
+    for service in report.health.iter().filter(|h| !h.healthy) {
+        ui::fail(&format!("{}: not answering", service.service));
+    }
+    ui::ok(&format!(
+        "Moved to Postgres {}: {} tables, every count equal. The dump is at {}; the old \
+         cluster stays in {}.",
+        plan.to,
+        report.tables,
+        report.dump.display(),
+        plan.data_from
+    ));
+    ui::say("");
+    Ok(())
+}
+
 // --- removing a deployment -------------------------------------------------------------
 //
 // Three commands because these are three different amounts of destruction, and conflating
@@ -2008,6 +2080,11 @@ pub struct UpdateArgs {
     /// version, this also offers the newer versions its registry publishes.
     #[arg(long)]
     pub infra: bool,
+    /// With `--infra`: when the database's new image cannot open its data (another
+    /// Postgres major, or a prerelease's release), move it as `konstruktor move-database`
+    /// does, after the rest of the update. Left out, the database stays where it is.
+    #[arg(long, requires = "infra")]
+    pub move_database: bool,
     /// Also move services to the newest major their repository publishes. Left out, a
     /// service stays on the major it runs and a newer one is only told: a major is where
     /// a service stops reading what it read. `--service` narrows it to one.
@@ -2284,6 +2361,48 @@ pub async fn update(args: UpdateArgs, json: bool) -> Result<()> {
             names.push(&advance.service);
         }
     }
+
+    // A database whose new image cannot open its data (another Postgres major, or a
+    // prerelease's release) moves only when asked to, after everything else. Unasked,
+    // nothing is updated.
+    let mut database_move = None;
+    if names.contains(&DB_COMPOSE_SERVICE) {
+        use konstruktor_core::database_move::{self, MoveEvent};
+        let say = |event: MoveEvent| {
+            if let MoveEvent::Step(title) = event {
+                ui::step(&ui::dim(&format!("{title}…")));
+            }
+        };
+        match database_move::needed(&dir, &say).await {
+            Ok(Some(plan)) => {
+                let what = format!(
+                    "The database moves from Postgres {} to {}: its data goes onto a new \
+                     cluster ({}), and the old one ({}) is kept.",
+                    plan.from, plan.to, plan.data_to, plan.data_from
+                );
+                if !args.move_database && !args.check {
+                    bail!(
+                        "{what} Pass --move-database to do that in this update. Nothing was \
+                         changed."
+                    );
+                }
+                ui::step(&what);
+                if !args.move_database {
+                    ui::step(&ui::dim(
+                        "  Only with --move-database: the update is refused without it.",
+                    ));
+                }
+                ui::say("");
+                names.retain(|name| *name != DB_COMPOSE_SERVICE);
+                database_move = Some(plan);
+            }
+            Ok(None) => {}
+            Err(error) => ui::warn(&format!(
+                "could not tell whether the database has to move ({error}); the update \
+                 refuses it if it does"
+            )),
+        }
+    }
     if args.check {
         ui::step(&format!(
             "{} would be updated: {}",
@@ -2380,9 +2499,11 @@ pub async fn update(args: UpdateArgs, json: bool) -> Result<()> {
             ),
         }
         ui::say("");
-        let question = match names.is_empty() {
-            true => "Finish the earlier update?".to_string(),
-            false => format!("Update {}?", names.join(", ")),
+        let question = match (names.is_empty(), database_move.is_some()) {
+            (true, true) => "Move the database?".to_string(),
+            (true, false) => "Finish the earlier update?".to_string(),
+            (false, true) => format!("Update {}, then move the database?", names.join(", ")),
+            (false, false) => format!("Update {}?", names.join(", ")),
         };
         let confirmed = inquire::Confirm::new(&question)
             .with_default(true)
@@ -2394,6 +2515,12 @@ pub async fn update(args: UpdateArgs, json: bool) -> Result<()> {
             ui::say("");
             return Ok(());
         }
+    }
+
+    // Only the database moves: the update has nothing else to do.
+    if names.is_empty() && owed.is_empty() && database_move.is_some() {
+        move_database_in(&dir, true).await?;
+        return Ok(());
     }
 
     // --- apply ----------------------------------------------------------------------
@@ -2409,7 +2536,7 @@ pub async fn update(args: UpdateArgs, json: bool) -> Result<()> {
         health_check: true,
     };
     ui::say("");
-    let report = updates::apply(&dir, &request, &|event| match event {
+    let mut report = updates::apply(&dir, &request, &|event| match event {
         updates::UpdateEvent::Step { title } => ui::step(&format!("{title}…")),
         updates::UpdateEvent::Line { line, .. } => ui::say(&ui::dim(&format!("  {line}"))),
         updates::UpdateEvent::Warning { message } => ui::warn(&message),
@@ -2429,6 +2556,23 @@ pub async fn update(args: UpdateArgs, json: bool) -> Result<()> {
         ui::step(&ui::dim(&format!(
             "If this update goes wrong: konstruktor restore {path}"
         )));
+    }
+    if database_move.is_some() {
+        let healthy = report
+            .health
+            .as_ref()
+            .is_none_or(|health| health.iter().all(|s| s.healthy));
+        if report.refused.is_empty() && report.unfinished.is_empty() && healthy {
+            ui::say("");
+            ui::step("Moving the database…");
+            move_database_in(&dir, true).await?;
+            report.updated.push(DB_COMPOSE_SERVICE.to_string());
+        } else {
+            ui::warn(
+                "The database was not moved: the rest of the update did not finish cleanly \
+                 (see below). `konstruktor move-database` moves it once it has.",
+            );
+        }
     }
     if report.updated.is_empty() && report.refused.is_empty() && !owed.is_empty() {
         ui::say("");
