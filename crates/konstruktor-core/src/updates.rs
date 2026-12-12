@@ -397,7 +397,7 @@ pub async fn advance_for(service: &str, image: &str) -> Option<Advance> {
     let (repository, tag) = bare.rsplit_once(':')?;
     if let Some((_, to)) = crate::config::hub::REPLACED_IMAGES
         .iter()
-        .find(|(replaced, _)| *replaced == repository)
+        .find(|(replaced, _)| *replaced == repository || *replaced == bare)
     {
         return Some(Advance {
             service: service.to_string(),
@@ -422,10 +422,7 @@ pub async fn advance_for(service: &str, image: &str) -> Option<Advance> {
 pub async fn advances(config: &HubConfig) -> Vec<Advance> {
     let mut found = Vec::new();
     for (service, image) in config.stack_images() {
-        // The graph server stays on the last build with SQL/PGQ.
-        if !is_infrastructure(config, &service)
-            || service == crate::config::hub::GRAPH_DB_COMPOSE_SERVICE
-        {
+        if !is_infrastructure(config, &service) {
             continue;
         }
         if let Some(advance) = advance_for(&service, &image).await {
@@ -2141,7 +2138,8 @@ mod tests {
     }
 
     /// The reporter follows `latest` and holds no data; it moves with the services.
-    /// Upstream RustFS is replaced by `jhnnsrs/lager`, whose major is then followed as is.
+    /// Upstream RustFS is replaced by `jhnnsrs/lager`, the graph server's daten 1.2.0 by
+    /// `jhnnsrs/daten-graph`, whose majors are then followed as they are.
     #[tokio::test]
     async fn upstream_rustfs_moves_to_lager_and_lager_stays_on_its_major() {
         let advance = advance_for("rustfs", "rustfs/rustfs:latest@sha256:abc")
@@ -2149,6 +2147,8 @@ mod tests {
             .expect("offered");
         assert_eq!(advance.to, "jhnnsrs/lager:1");
         assert_eq!(advance_for("rustfs", "jhnnsrs/lager:1").await, None);
+        let graph = advance_for("db_graphs", "jhnnsrs/daten:1.2.0@sha256:abc").await;
+        assert_eq!(graph.expect("offered").to, "jhnnsrs/daten-graph:1");
     }
 
     #[test]

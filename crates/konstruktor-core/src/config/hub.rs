@@ -563,10 +563,9 @@ pub const DB_COMPOSE_SERVICE: &str = "db";
 /// The graph server's compose service, and the host its databases are reached at.
 pub const GRAPH_DB_COMPOSE_SERVICE: &str = "db_graphs";
 
-/// The graph server's image: the last daten with SQL/PGQ (Postgres 19beta3, pgvector 0.8.6,
-/// PostGIS 3.6.4). Pinned: it never follows a channel, so no update moves it.
-pub const GRAPH_DB_IMAGE: &str =
-    "jhnnsrs/daten:1.2.0@sha256:5d00dc2000b833b9f9a7dea625d5d3516e9b5ee870f41c2381546040fcbaa043";
+/// The graph server's image: Postgres 19beta3, the last with SQL/PGQ, frozen on daten 1.2.0
+/// and released as `jhnnsrs/daten-graph`, whose major moves only when the data has to.
+pub const GRAPH_DB_IMAGE: &str = "jhnnsrs/daten-graph:1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbBlock {
@@ -2278,8 +2277,13 @@ pub const REDIS_IMAGE: &str = "redis:8.10.1";
 /// when the data has to. See [`MinioBlock`].
 pub const STORAGE_IMAGE: &str = "jhnnsrs/lager:1";
 
-/// Images replaced by one of the hub's own: a hub still on one is offered the replacement.
-pub const REPLACED_IMAGES: [(&str, &str); 1] = [("rustfs/rustfs", STORAGE_IMAGE)];
+/// Images replaced by one of the hub's own, by repository or by `repository:tag`: a hub
+/// still on one is offered the replacement.
+pub const REPLACED_IMAGES: [(&str, &str); 2] = [
+    ("rustfs/rustfs", STORAGE_IMAGE),
+    // The same build: daten-graph 1 is daten 1.2.0.
+    ("jhnnsrs/daten:1.2.0", GRAPH_DB_IMAGE),
+];
 /// The run-once container that creates the buckets and the services' user in RustFS.
 pub const STORAGE_INIT_IMAGE: &str = "jhnnsrs/init:latest";
 
