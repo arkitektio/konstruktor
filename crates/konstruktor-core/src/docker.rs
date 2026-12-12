@@ -502,6 +502,13 @@ pub(crate) fn socket_path(endpoint: &str, default: &str) -> Option<String> {
 /// ("Up 2 hours") and nothing else knows it, while `inspect` is the only one that gives
 /// the labels as a map and the resolved image id. `ps --format json` flattens labels into
 /// a comma-joined string that cannot be parsed back, and omits the image id entirely.
+/// Whether a container's status says it exited with an error: a code other than 0, or
+/// than a stop's signal (137, 143). `None` when it did not exit.
+pub fn exited_with_error(status: Option<&str>) -> Option<bool> {
+    let code = status?.strip_prefix("Exited (")?.split(')').next()?;
+    Some(!matches!(code.trim(), "0" | "137" | "143"))
+}
+
 pub async fn list_deployment_containers(path: &str) -> Result<Vec<Container>, String> {
     // The sync accessor, not `discover`: this runs behind a dashboard that has already
     // probed, so the answer is cached. On a cold path it costs one `--version` and no

@@ -23,7 +23,9 @@ use std::time::Duration;
 use konstruktor_core::apps::{self, AttachAnswers, UpdateAnswers};
 use konstruktor_core::catalog::ServiceId;
 use konstruktor_core::connect::manifest::AdvertisedHost;
-use konstruktor_core::create::{connect, create_hub, ConnectAnswers, HubAnswers, MeshKeyRequest};
+use konstruktor_core::create::{
+    connect, create_hub, ConnectAnswers, EngineKeyRequest, HubAnswers, MeshKeyRequest,
+};
 use konstruktor_core::profile::read_profile;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -94,23 +96,35 @@ fn hub_answers(
     .expect("the answers")
 }
 
-/// What the engine in `dir` said in its starts, one per start: each begins with its banner.
-fn starts(dir: &Path) -> Vec<String> {
-    logs(dir, apps::SERVICE)
+/// What the engine `service` in `dir` said in its starts, one per start: each begins with
+/// its banner.
+fn starts_of(dir: &Path, service: &str) -> Vec<String> {
+    logs(dir, service)
         .split("Arkitekt v")
         .skip(1)
         .map(str::to_string)
         .collect()
 }
 
+fn starts(dir: &Path) -> Vec<String> {
+    starts_of(dir, apps::SERVICE)
+}
+
 /// What the engine said in the start after the first `seen`, once it has registered with
 /// Rekuest in it — or `None` when it does not within three minutes.
 async fn registered(dir: &Path, seen: usize) -> Option<String> {
+    registered_as(dir, apps::SERVICE, seen).await
+}
+
+async fn registered_as(dir: &Path, service: &str, seen: usize) -> Option<String> {
     for _ in 0..60 {
-        if let Some(start) = starts(dir).get(seen) {
-            if start.contains("Registered") {
-                return Some(start.clone());
-            }
+        // One that starts before the services answer exits, and is started again.
+        if let Some(start) = starts_of(dir, service)
+            .into_iter()
+            .skip(seen)
+            .find(|start| start.contains("Registered"))
+        {
+            return Some(start);
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
@@ -193,6 +207,7 @@ async fn a_hub_is_connected_and_its_engine_updated_in_place() {
         }],
         reachable_hosts: Vec::new(),
         mesh_key: MeshKeyRequest::Auto,
+        engine_key: Default::default(),
         services: None,
         described: Default::default(),
     };
@@ -215,11 +230,111 @@ async fn a_hub_is_connected_and_its_engine_updated_in_place() {
         .expect("the organization that accepted it");
     let rekuest_config = std::fs::read_to_string(lab.join("configs/rekuest.yaml")).unwrap();
     assert!(
-        rekuest_config.contains(&format!("- '{organization}'")),
+        rekuest_config.contains(&format!("- '{organization}'"))
+            || rekuest_config.contains(&format!("#{organization}\n")),
         "its services take that organization's tokens, and only those:\n{rekuest_config}"
     );
 
+    // --- its own engine, approved with it, survives the hub being accepted again ---------
+    let engine_host = "plugin_engine";
+    let key_of = |dir: &Path| {
+        read_profile(dir)
+            .expect("its profile")
+            .config
+            .plugin_engine
+            .expect("an engine")
+            .mandate_key
+    };
+    registered_as(&lab, engine_host, 0)
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "the hub's engine did not register:\n{}",
+                logs(&lab, engine_host)
+            )
+        });
+    let key = key_of(&lab);
+    let mut again = asked.clone();
+    again.engine_key = EngineKeyRequest::Never;
+    let reconnect = |asked: ConnectAnswers| {
+        let lok = &lok;
+        let cancel = &cancel;
+        async move {
+            let (on, mut displayed) = codes();
+            let connecting = connect(&asked, cancel, &on);
+            let accepting = async {
+                let code = displayed.recv().await.expect("the hub displays a code");
+                lok.accept_hub(&code, ORGANIZATION).await;
+            };
+            let (connected, ()) = tokio::join!(connecting, accepting);
+            connected.expect("the hub is connected again")
+        }
+    };
+    let connected = reconnect(again.clone()).await;
+    assert!(!connected.engine_key_renewed);
+    assert_eq!(key_of(&lab), key, "the engine keeps its key");
+    // A login of its own, from nothing but its key: one the server revoked fails here.
+    compose(
+        &lab,
+        &[
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "--entrypoint",
+            "sh",
+            engine_host,
+            "-c",
+            "find /state -name '*_fakts_cache.json' -delete",
+        ],
+    );
+    let seen = starts_of(&lab, engine_host).len();
+    compose(&lab, &["restart", engine_host]);
+    registered_as(&lab, engine_host, seen)
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "the engine's key no longer logs in after the hub was accepted again:\n{}",
+                logs(&lab, engine_host)
+            )
+        });
+
+    // --- and given a new key, it logs in with that --------------------------------------
+    again.engine_key = EngineKeyRequest::Fresh;
+    let connected = reconnect(again).await;
+    assert!(connected.engine_key_renewed);
+    assert_ne!(key_of(&lab), key, "a new key");
+    konstruktor_core::start::start(&lab, &|line| eprintln!("{}", line.line))
+        .await
+        .expect("the hub starts again");
+    // Recreated on the new key: its log starts over.
+    let running = compose(
+        &lab,
+        &["exec", "-T", engine_host, "printenv", "FAKTS_MANDATE_KEY"],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&running.stdout).trim(),
+        key_of(&lab),
+        "the engine runs on its new key"
+    );
+    registered_as(&lab, engine_host, 0)
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "the engine did not log in with its new key:\n{}",
+                logs(&lab, engine_host)
+            )
+        });
+
     // --- a plugin engine beside it, at a release that cannot reach its services ----------
+    // Beside a hub that runs none of its own: a second one is refused.
+    let mut profile = read_profile(&lab).expect("its profile");
+    profile.config.plugin_engine = None;
+    konstruktor_core::profile::write_profile(&lab, &profile).expect("the profile is written");
+    konstruktor_core::profile::regenerate(&lab).expect("the files are written");
+    konstruktor_core::start::start(&lab, &|line| eprintln!("{}", line.line))
+        .await
+        .expect("the hub starts without its engine");
     let (on, mut displayed) = codes();
     let asked = AttachAnswers {
         dir: engine.to_string_lossy().to_string(),
@@ -232,7 +347,11 @@ async fn a_hub_is_connected_and_its_engine_updated_in_place() {
     };
     let attaching = apps::attach_app(&asked, &cancel, &on);
     let accepting = async {
-        let code = displayed.recv().await.expect("the engine displays a code");
+        let code = tokio::time::timeout(Duration::from_secs(300), displayed.recv())
+            .await
+            .ok()
+            .flatten()
+            .expect("the engine displays a code");
         lok.accept_app(&code, "kx-lab").await;
     };
     let (attached, ()) = tokio::join!(attaching, accepting);

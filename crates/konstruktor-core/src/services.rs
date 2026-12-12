@@ -341,6 +341,7 @@ pub fn answers_from_disk(dir: &Path, change: ServiceChange) -> Result<ConnectAns
         } else {
             MeshKeyRequest::Never
         },
+        engine_key: crate::create::EngineKeyRequest::Never,
         services: Some(change),
         described: BTreeMap::new(),
     })

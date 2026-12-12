@@ -14,7 +14,7 @@
 use anyhow::{bail, Result};
 use clap::Args;
 use konstruktor_core::connect::manifest::AdvertisedHost;
-use konstruktor_core::create::{self, ConnectAnswers, MeshKeyRequest};
+use konstruktor_core::create::{self, ConnectAnswers, EngineKeyRequest, MeshKeyRequest};
 use konstruktor_core::{credentials, hosts, profile};
 use tokio_util::sync::CancellationToken;
 
@@ -55,6 +55,12 @@ pub struct ConnectArgs {
     /// whose key expired before it joined, or whose node the coordination server removed.
     #[arg(long, default_value = "auto", value_parser = parse_mesh_key)]
     pub mesh_key: MeshKeyRequest,
+    /// Whether to give the plugin engine a new key: auto · fresh · never.
+    ///
+    /// auto gives it one when the engine is restarting or exited with an error; its key
+    /// was likely revoked. fresh always does; never keeps the one it has.
+    #[arg(long, default_value = "auto", value_parser = parse_engine_key)]
+    pub engine_key: EngineKeyRequest,
     /// Shorthand for `--mesh-key fresh`. Kept for scripts that already pass it; the
     /// help shows the one spelling.
     #[arg(long, hide = true)]
@@ -78,6 +84,15 @@ pub struct DisconnectArgs {
     /// Answer yes to the confirmation. It is never asked when this is not a terminal.
     #[arg(long, short = 'y')]
     pub yes: bool,
+}
+
+fn parse_engine_key(value: &str) -> Result<EngineKeyRequest, String> {
+    match value {
+        "auto" => Ok(EngineKeyRequest::Auto),
+        "fresh" => Ok(EngineKeyRequest::Fresh),
+        "never" => Ok(EngineKeyRequest::Never),
+        other => Err(format!("`{other}` is not one of auto, fresh, never")),
+    }
 }
 
 fn parse_mesh_key(value: &str) -> Result<MeshKeyRequest, String> {
@@ -215,6 +230,7 @@ pub(crate) async fn connect(dir: &std::path::Path, args: &ConnectArgs) -> Result
         // something outside this machine can make.
         reachable_hosts: Vec::new(),
         mesh_key,
+        engine_key: args.engine_key,
         // `konstruktor hub services` changes them, through this same call.
         services: None,
         described: Default::default(),
@@ -256,6 +272,9 @@ pub(crate) async fn connect(dir: &std::path::Path, args: &ConnectArgs) -> Result
             "Also connected to organization {}.",
             others.join(", ")
         ));
+    }
+    if done.engine_key_renewed {
+        ui::step("The plugin engine was given a new key.");
     }
     let started = restart_if_running(dir).await?;
     crate::create::report_outcome(

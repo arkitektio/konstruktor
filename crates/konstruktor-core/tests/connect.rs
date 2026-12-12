@@ -97,6 +97,7 @@ fn answers(dir: &Path, server: &MockServer) -> ConnectAnswers {
         }],
         reachable_hosts: Vec::new(),
         mesh_key: MeshKeyRequest::Never,
+        engine_key: Default::default(),
         services: None,
         // What the image of a service that is added says, by image, as if it had just
         // been asked: no test here has an engine to ask one with.

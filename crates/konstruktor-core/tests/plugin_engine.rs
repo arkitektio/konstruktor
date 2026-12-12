@@ -386,7 +386,10 @@ fn an_engine_the_server_approved_with_the_hub_is_kept() {
         "plugin_engine": {"mandate": "1", "key_sha256": sha256_hex(&key), "client_ids": []}
     }));
 
-    assert_eq!(confirm_plugin_engine(&mut config, &approved), None);
+    assert_eq!(
+        confirm_plugin_engine(&mut config, &approved, false, false),
+        None
+    );
     assert!(config.running_plugin_engine().is_some());
 }
 
@@ -413,7 +416,10 @@ fn an_unconnected_hubs_engine_runs_once_the_server_approved_it() {
     let approved = envelope(serde_json::json!({
         "plugin_engine": {"mandate": "1", "key_sha256": sha256_hex(&key), "client_ids": []}
     }));
-    assert_eq!(confirm_plugin_engine(&mut config, &approved), None);
+    assert_eq!(
+        confirm_plugin_engine(&mut config, &approved, false, false),
+        None
+    );
     assert!(config.running_plugin_engine().is_some());
     assert!(!engine_of(&config).is_null());
 }
@@ -429,7 +435,7 @@ fn an_engine_the_server_never_approved_is_left_out_and_says_so() {
         // As `create_hub` leaves it on a hub accepted elsewhere: wanted, not yet running.
         let mut config = with_engine(remote(kabinet_hub()));
         config.plugin_engine.as_mut().unwrap().enabled = false;
-        let warning = confirm_plugin_engine(&mut config, &envelope(answer));
+        let warning = confirm_plugin_engine(&mut config, &envelope(answer), false, false);
 
         assert!(warning.is_some_and(|w| w.contains("did not approve the plugin engine")));
         assert!(config.plugin_engine.is_none());
@@ -437,19 +443,24 @@ fn an_engine_the_server_never_approved_is_left_out_and_says_so() {
     }
 }
 
-/// Connecting into one more organization does not ask for an engine an earlier grant
-/// approved, so that grant says nothing of it — which must not take the engine away.
+/// Another organization skips the key it already knows, which must not take the engine
+/// away; the organization that approved it leaving it out means the key was revoked.
 #[test]
 fn an_approved_engine_outlives_a_grant_that_does_not_mention_it() {
     let mut config = with_engine(remote(kabinet_hub()));
     assert!(config.running_plugin_engine().is_some());
+    let silent = envelope(serde_json::json!({}));
 
     assert_eq!(
-        confirm_plugin_engine(&mut config, &envelope(serde_json::json!({}))),
+        confirm_plugin_engine(&mut config, &silent, false, false),
         None
     );
     assert!(config.running_plugin_engine().is_some());
     assert!(!engine_of(&config).is_null());
+
+    let warning = confirm_plugin_engine(&mut config, &silent, false, true).expect("says so");
+    assert!(warning.contains("--engine-key fresh"), "{warning}");
+    assert!(config.running_plugin_engine().is_some());
 }
 
 #[test]

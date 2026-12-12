@@ -275,7 +275,59 @@ pub async fn check(
         });
     }
 
-    // --- 5. what shares a replaced container's network -----------------------------
+    // --- 5. every other container: the engine, sidecars, attached apps ---------------
+    // Nothing above asks them, and a crash loop there is as much a fault of the hub.
+    let mut others: Vec<&Container> = last
+        .values()
+        .filter(|c| {
+            let name = c.service.as_deref().unwrap_or_default();
+            !results.iter().any(|r| r.service == name)
+        })
+        .collect();
+    others.sort_by_key(|c| c.service.clone());
+    for container in others {
+        let name = container.service.clone().unwrap_or_default();
+        let restarts = seen_down.get(&name).copied().unwrap_or(false);
+        let state = container.state.as_deref().unwrap_or("gone");
+        let exited_cleanly = state == "exited"
+            && docker::exited_with_error(container.status.as_deref()) == Some(false);
+        if (state == "running" && !restarts) || exited_cleanly {
+            continue;
+        }
+        let engine = config
+            .plugin_engine
+            .as_ref()
+            .is_some_and(|engine| engine.host == name);
+        let detail = match (engine, state) {
+            (true, _) => format!(
+                "{} — a refused login, most likely: `konstruktor hub connect --engine-key \
+                 fresh` gives it a new key",
+                if state == "running" {
+                    "keeps restarting"
+                } else {
+                    "is not running"
+                }
+            ),
+            (false, "running") => "keeps restarting".to_string(),
+            (false, other) => format!("container is {other}"),
+        };
+        on_event(HealthEvent::Checked {
+            service: name.clone(),
+            healthy: false,
+            detail: detail.clone(),
+        });
+        results.push(ServiceHealth {
+            service: name,
+            container_state: container.state.clone(),
+            restarts_seen: restarts,
+            http_status: None,
+            url: None,
+            healthy: false,
+            detail,
+        });
+    }
+
+    // --- 6. what shares a replaced container's network -----------------------------
     // A LiveKit left in a recreated sidecar's namespace runs and answers nothing; no
     // check above asks it.
     for stranded in crate::netns::stranded(dir).await {

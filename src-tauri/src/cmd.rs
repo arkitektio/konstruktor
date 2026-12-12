@@ -1053,6 +1053,7 @@ pub async fn connect_hub(
             hosts,
             reachable_hosts,
             mesh_key,
+            engine_key: Default::default(),
             services: None,
             described: Default::default(),
         },

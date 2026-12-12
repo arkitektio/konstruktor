@@ -167,6 +167,7 @@ async fn a_hub_is_accepted_by_a_coordination_server_of_ones_own() {
         }],
         reachable_hosts: Vec::new(),
         mesh_key: MeshKeyRequest::Auto,
+        engine_key: Default::default(),
         services: None,
         described: Default::default(),
     };

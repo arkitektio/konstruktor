@@ -975,22 +975,38 @@ pub fn add_plugin_engine(
 /// and drops it otherwise: a server from before client requests ignores the request, and an
 /// engine whose token it never heard of would fail its login on every start. Says why it
 /// went, when it did.
+///
+/// A running engine stays: another organization skips a key it already knows. `renewed`:
+/// its key is new, and stays switched off until approved. `rejoined`: accepted by an
+/// organization it was connected to, which approves a key that still works.
 pub fn confirm_plugin_engine(
     config: &mut HubConfig,
     envelope: &crate::connect::authorize::HubEnvelope,
+    renewed: bool,
+    rejoined: bool,
 ) -> Option<String> {
     let engine = config.wanted_plugin_engine()?;
-    // Approved already, by an earlier grant: connecting into one more organization does not
-    // ask for it again ([`connect`]), and must not take a running engine away for not
-    // approving what it never asked.
+    let approved = envelope.approves_client(&engine.host, &engine.mandate_key);
     if engine.enabled {
-        return None;
+        return (rejoined && !approved).then(|| {
+            "The coordination server did not approve the plugin engine's key again: it was \
+             revoked, and the engine cannot log in. `konstruktor hub connect --engine-key \
+             fresh` gives it a new one."
+                .into()
+        });
     }
-    if envelope.approves_client(&engine.host, &engine.mandate_key) {
+    if approved {
         if let Some(engine) = config.plugin_engine.as_mut() {
             engine.enabled = true;
         }
         return None;
+    }
+    if renewed {
+        return Some(
+            "The coordination server did not approve the plugin engine's new key, so the \
+             engine is switched off until it does: connect again."
+                .into(),
+        );
     }
     config.plugin_engine = None;
     Some(
@@ -1403,6 +1419,68 @@ impl MeshKeyRequest {
     }
 }
 
+/// Whether connecting gives the hub's plugin engine a new mandate key. Its current one is
+/// sent otherwise: the coordination server revokes the key of an engine the hub no longer
+/// asks for, and a revoked key never works again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EngineKeyRequest {
+    /// A new one when the engine cannot log in with its own: restarting, or exited with an
+    /// error.
+    #[default]
+    Auto,
+    /// A new one regardless.
+    Fresh,
+    /// Never a new one.
+    Never,
+}
+
+impl EngineKeyRequest {
+    pub fn renews(self, failing: bool) -> bool {
+        match self {
+            Self::Auto => failing,
+            Self::Fresh => true,
+            Self::Never => false,
+        }
+    }
+}
+
+/// Removes the login the engine in `dir` keeps in its state volume, so it logs in with the
+/// key it is given rather than a session of the one it had.
+async fn forget_engine_session(dir: &Path, host: &str) -> Result<(), String> {
+    let forget = "find /state -name '*_fakts_cache.json' -delete";
+    let args = [
+        "compose",
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--entrypoint",
+        "sh",
+        host,
+        "-c",
+        forget,
+    ];
+    crate::compose::run_streamed(dir, args.map(String::from).to_vec(), &|_| {})
+        .await
+        .map(|_| ())
+}
+
+/// Whether the compose service `host` in `dir` is restarting, or exited with an error.
+pub async fn failing(dir: &Path, host: &str) -> bool {
+    let Ok(containers) = crate::docker::list_deployment_containers(&dir.to_string_lossy()).await
+    else {
+        return false;
+    };
+    containers
+        .iter()
+        .filter(|c| c.service.as_deref() == Some(host))
+        .any(|c| match c.state.as_deref() {
+            Some("restarting") => true,
+            Some("exited") => crate::docker::exited_with_error(c.status.as_deref()) == Some(true),
+            _ => false,
+        })
+}
+
 /// The advertised hosts, by name.
 fn host_names(hosts: &[AdvertisedHost]) -> Vec<String> {
     hosts.iter().map(|h| h.host.clone()).collect()
@@ -1428,6 +1506,7 @@ pub struct ConnectAnswers {
     /// Of `hosts`, the ones an external probe reached.
     pub reachable_hosts: Vec<String>,
     pub mesh_key: MeshKeyRequest,
+    pub engine_key: EngineKeyRequest,
     /// Services to add or take out with this authorization — see [`crate::services`].
     /// Checked before anything is sent, and folded into the profile only once accepted.
     pub services: Option<crate::services::ServiceChange>,
@@ -1448,6 +1527,8 @@ pub struct Connected {
     pub mesh_granted: bool,
     /// The hub now reports its own health (the grant carried a refresh token).
     pub reporter_enabled: bool,
+    /// The plugin engine was given a new mandate key.
+    pub engine_key_renewed: bool,
     /// What the service change did, when one was asked for.
     pub services: Option<crate::services::ServicePlan>,
 }
@@ -1562,6 +1643,19 @@ pub async fn connect(
     let store = registry::load();
 
     let request_auth_key = answers.mesh_key.asks(&config);
+    let engine_key_renewed = match config.wanted_plugin_engine() {
+        Some(engine) => answers
+            .engine_key
+            .renews(engine.enabled && failing(&answers.dir, &engine.host).await),
+        None => false,
+    };
+    if engine_key_renewed {
+        if let Some(engine) = config.plugin_engine.as_mut() {
+            engine.mandate_key = crate::secrets::generate_mandate_key();
+            // Runs again once the server approves the new key.
+            engine.enabled = false;
+        }
+    }
     // A hub about to get a key, or already on the mesh, keeps declaring its mesh alias —
     // re-authorizing would otherwise drop it.
     let on_mesh = request_auth_key || config.mesh.as_ref().is_some_and(|m| m.enabled);
@@ -1586,7 +1680,7 @@ pub async fn connect(
         .map_err(CreateError::Answers)?;
 
     on(CreateEvent::Building);
-    let mut request = build_hub_request(
+    let request = build_hub_request(
         &config,
         &HubManifestOptions {
             identifier: answers.identifier.trim().to_string(),
@@ -1608,12 +1702,6 @@ pub async fn connect(
             described: said.clone(),
         },
     );
-    // An engine an earlier grant approved runs already: connecting into one more
-    // organization does not ask for it again ([`confirm_plugin_engine`] leaves it be).
-    if config.running_plugin_engine().is_some() {
-        request.hub.clients.clear();
-    }
-
     let grant = authorize::start(&answers.coord_server, &request).await?;
     on(CreateEvent::Staged {
         user_code: grant.user_code.clone(),
@@ -1649,7 +1737,16 @@ pub async fn connect(
     }
 
     enable_reporter(&mut config, &envelope);
-    if let Some(warning) = confirm_plugin_engine(&mut config, &envelope) {
+    let rejoined = crate::credentials::read_credentials(&answers.dir).is_some_and(|held| {
+        envelope
+            .self_
+            .as_ref()
+            .and_then(|own| own.organization.as_deref())
+            .is_some_and(|org| held.organizations().iter().any(|o| o == org))
+    });
+    if let Some(warning) =
+        confirm_plugin_engine(&mut config, &envelope, engine_key_renewed, rejoined)
+    {
         on(CreateEvent::Log { line: warning });
     }
     // Added to, never narrowed: an origin somebody put into the profile by hand stays.
@@ -1701,6 +1798,18 @@ pub async fn connect(
     crate::migrate::write_hub(&answers.dir, &config, &files)?;
     // So the next start does not ask a service that was just added again.
     crate::contract::remember(&answers.dir, &config, &said)?;
+    if engine_key_renewed {
+        if let Some(engine) = config.running_plugin_engine() {
+            if let Err(error) = forget_engine_session(&answers.dir, &engine.host).await {
+                on(CreateEvent::Log {
+                    line: format!(
+                        "The plugin engine's old session could not be removed ({error}); it \
+                         logs in with its new key once that session is refused"
+                    ),
+                });
+            }
+        }
+    }
 
     // The registry record now describes the wrong hub: the identifier is editable on the
     // authorize screen, the coordination server can differ, and `last_generated_at` has to
@@ -1729,6 +1838,7 @@ pub async fn connect(
         mesh_requested: request_auth_key,
         mesh_granted: request_auth_key && mesh_granted,
         reporter_enabled,
+        engine_key_renewed,
         services,
     })
 }

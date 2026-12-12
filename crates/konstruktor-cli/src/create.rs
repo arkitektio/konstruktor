@@ -516,6 +516,7 @@ pub async fn run(mut args: CreateArgs, json: bool) -> Result<()> {
                     } else {
                         MeshKeyRequest::Never
                     },
+                    engine_key: Default::default(),
                     request_auth_key: false,
                     no_open: args.no_open,
                     yes: true,
