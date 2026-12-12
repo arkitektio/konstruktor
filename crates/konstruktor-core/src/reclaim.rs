@@ -169,6 +169,10 @@ pub struct DataDirs {
 pub fn repair_images(config: &HubConfig) -> Vec<String> {
     let mut images = vec![
         config.db.image.clone(),
+        config
+            .graph_db
+            .as_ref()
+            .map_or_else(|| config.db.image.clone(), |g| g.image.clone()),
         config.minio.image.clone(),
         config.gateway.image.clone(),
         config.local_redis.image.clone(),
@@ -184,9 +188,14 @@ pub fn repair_images(config: &HubConfig) -> Vec<String> {
 pub fn data_dirs(dir: &Path, config: &HubConfig) -> DataDirs {
     let mut found = DataDirs::default();
 
-    for mount in [config.db.mount.as_deref(), config.minio.mount.as_deref()]
-        .into_iter()
-        .flatten()
+    let graph = config.graph_db.as_ref().and_then(|g| g.mount.as_deref());
+    for mount in [
+        config.db.mount.as_deref(),
+        graph,
+        config.minio.mount.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         match resolve_mount(dir, mount) {
             Ok(Some(path)) => found.removable.push(path),

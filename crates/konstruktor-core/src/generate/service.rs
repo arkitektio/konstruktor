@@ -324,7 +324,7 @@ pub(crate) fn hub_blocks(config: &HubConfig, id: ServiceId, issued: &IssuedIdent
                         map(vec![
                             ("db_name", s(database)),
                             ("engine", s("django.db.backends.postgresql")),
-                            ("host", s("db")),
+                            ("host", s(service.database_server(name))),
                             ("password", s(&config.db.postgres_password)),
                             ("port", Value::from(5432)),
                             ("username", s(&config.db.postgres_user)),

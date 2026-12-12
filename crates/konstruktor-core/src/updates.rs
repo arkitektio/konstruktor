@@ -408,7 +408,10 @@ pub async fn advance_for(service: &str, image: &str) -> Option<Advance> {
 pub async fn advances(config: &HubConfig) -> Vec<Advance> {
     let mut found = Vec::new();
     for (service, image) in config.stack_images() {
-        if !is_infrastructure(config, &service) {
+        // The graph server stays on the last build with SQL/PGQ.
+        if !is_infrastructure(config, &service)
+            || service == crate::config::hub::GRAPH_DB_COMPOSE_SERVICE
+        {
             continue;
         }
         if let Some(advance) = advance_for(&service, &image).await {
@@ -607,7 +610,30 @@ pub async fn guard_on(
     let data = crate::backup::live_pgdata_major(dir, config).await;
     let server = crate::docker::image_pg_major(image).await;
     match crate::backup::major_move(data, server) {
-        crate::backup::MajorMove::Same(_) => Guard::Clear,
+        crate::backup::MajorMove::Same(_) => {
+            let running = deployed_pg_version(dir, service).await;
+            let next = crate::docker::image_pg_version(image).await;
+            match (running, next) {
+                (Some(running), Some(next)) if prerelease_move(&running, &next) => {
+                    Guard::Refuse(format!(
+                        "the database image runs Postgres {next}, and this hub's data was \
+                         written by Postgres {running}. A prerelease's cluster opens only on \
+                         its own build, so recreating `{service}` would leave it \
+                         crash-looping. Back the hub up (`konstruktor backup`), create a new \
+                         hub on the new image, and replay the dump into it \
+                         (`konstruktor restore`)."
+                    ))
+                }
+                (Some(_), Some(_)) => Guard::Clear,
+                _ => Guard::Warn(
+                    "the exact Postgres build on one of the two sides could not be read — \
+                     the image this hub's database was created from, or the new image's \
+                     `PG_VERSION` — so whether the new image can open a prerelease's cluster \
+                     is unverified"
+                        .to_string(),
+                ),
+            }
+        }
         crate::backup::MajorMove::Across { data, server } => Guard::Refuse(format!(
             "the database image is now Postgres {server}, and this hub's data was written \
              by Postgres {data}. Postgres will not open a cluster from another major, so \
@@ -621,6 +647,41 @@ pub async fn guard_on(
                 .to_string(),
         ),
     }
+}
+
+/// The Postgres version (`PG_VERSION`) of the image compose service `service` was created
+/// from, when its container exists.
+async fn deployed_pg_version(dir: &std::path::Path, service: &str) -> Option<String> {
+    let output = crate::engine_probe::engine()
+        .async_command()
+        .args(["compose", "ps", "-a", "-q", service])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let container = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    let output = crate::engine_probe::engine()
+        .async_command()
+        .args(["inspect", "--format", "{{.Image}}", &container])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())?;
+    crate::docker::image_pg_version(String::from_utf8_lossy(&output.stdout).trim()).await
+}
+
+/// Whether moving a cluster from Postgres `from` to `to` (Debian versions, `19~beta3-1…`,
+/// `19.0-2…`) crosses a prerelease: its catalog changes between builds of one major.
+pub fn prerelease_move(from: &str, to: &str) -> bool {
+    let upstream = |v: &str| v.split('-').next().unwrap_or(v).to_string();
+    let (from, to) = (upstream(from), upstream(to));
+    from != to && (from.contains('~') || to.contains('~'))
 }
 
 /// Where a backup taken before an update goes unless somebody says otherwise: a
@@ -2067,6 +2128,20 @@ mod tests {
     }
 
     /// The reporter follows `latest` and holds no data; it moves with the services.
+    #[test]
+    fn a_prerelease_cluster_opens_only_on_its_own_build() {
+        assert!(prerelease_move("19~beta3-1.pgdg13+1", "19.0-2.pgdg13+1"));
+        assert!(prerelease_move(
+            "19~beta3-1.pgdg13+1",
+            "19~beta4-1.pgdg13+1"
+        ));
+        assert!(!prerelease_move(
+            "19~beta3-1.pgdg13+1",
+            "19~beta3-1.pgdg13+2"
+        ));
+        assert!(!prerelease_move("19.0-2.pgdg13+1", "19.1-1.pgdg13+1"));
+    }
+
     #[test]
     fn the_reporter_is_not_held_back_as_infrastructure() {
         let mut config = crate::config::hub::build_hub_config(&Default::default());

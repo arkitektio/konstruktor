@@ -24,7 +24,7 @@ fn example() -> ServiceId {
 /// `example`, asking for these databases.
 fn asking_for(databases: &[&str]) -> Description {
     let mut said = support::example();
-    said.needs.databases = databases.iter().map(|name| name.to_string()).collect();
+    said.needs.databases = databases.iter().map(|name| (*name).into()).collect();
     said
 }
 
@@ -135,6 +135,59 @@ fn a_service_declaring_two_databases_gets_both() {
     );
     let back: HubConfig = serde_norway::from_str(&text).unwrap();
     assert_eq!(back, config);
+}
+
+/// A database that requires `property_graphs` lives on the graph server: pulled in only
+/// for it, and said back as an object only for it.
+#[test]
+fn a_database_requiring_property_graphs_lives_on_the_graph_server() {
+    let mut says = asking_for(&["main"]);
+    says.needs.databases.push(
+        serde_json::from_str(r#"{"name": "graph", "requires": ["property_graphs"]}"#).unwrap(),
+    );
+    let (mut config, said) = hub_with(says.clone());
+    assert!(config.graph_db.is_none());
+    config.provide(&said);
+
+    let graph = config.graph_db.clone().expect("minted for it");
+    assert_eq!(graph.image, konstruktor_core::config::hub::GRAPH_DB_IMAGE);
+    let files = generate_hub_files(&config, &IssuedIdentity::default(), &said);
+    let compose: Value = serde_norway::from_str(&files["docker-compose.yaml"]).unwrap();
+    let services = &compose["services"];
+    assert_eq!(
+        services["db"]["environment"]["POSTGRES_MULTIPLE_DATABASES"].as_str(),
+        Some("rekuest_main,mikro_main,example_main")
+    );
+    assert_eq!(
+        services["db_graphs"]["environment"]["POSTGRES_MULTIPLE_DATABASES"].as_str(),
+        Some("example_graph")
+    );
+    assert_eq!(
+        services["db_graphs"]["image"].as_str(),
+        Some(graph.image.as_str())
+    );
+    assert!(services["example"]["depends_on"].get("db_graphs").is_some());
+    assert!(services["mikro"]["depends_on"].get("db_graphs").is_none());
+
+    let facts =
+        konstruktor_core::contract::facts(&config, example(), &IssuedIdentity::default(), &said);
+    assert_eq!(
+        facts["databases"]["graph"]["host"].as_str(),
+        Some("db_graphs")
+    );
+    assert_eq!(facts["databases"]["main"]["host"].as_str(), Some("db"));
+
+    let dumped = serde_json::to_value(&says.needs.databases).unwrap();
+    assert_eq!(
+        dumped,
+        serde_json::json!(["main", {"name": "graph", "requires": ["property_graphs"]}])
+    );
+
+    // A hub without such a service has no graph server at all.
+    let (mut plain, said) = hub_with(asking_for(&["main"]));
+    plain.provide(&said);
+    let files = generate_hub_files(&plain, &IssuedIdentity::default(), &said);
+    assert!(!files["docker-compose.yaml"].contains("db_graphs"));
 }
 
 /// A service that keeps nothing in Postgres gets nothing there, and waits on no database.

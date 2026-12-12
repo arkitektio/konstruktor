@@ -534,6 +534,7 @@ pub async fn provision(
         crate::backup::wait_for_database(dir, config, "database", &|_| {})
             .await
             .map_err(|e| StartError::Compose(e.to_string()))?;
+        start_graph_server(dir, config, &provided.databases, on_line).await?;
         for database in &provided.databases {
             ensure_database(dir, config, database, &say).await?;
         }
@@ -788,6 +789,7 @@ pub async fn apply_services(
         })
         .await
         .map_err(|e| StartError::Compose(e.to_string()))?;
+        start_graph_server(dir, &config, &databases, on_line).await?;
         for database in &databases {
             ensure_database(dir, &config, database, &say).await?;
         }
@@ -844,19 +846,26 @@ fn plain_identifier(name: &str) -> bool {
         && name.len() <= crate::config::hub::POSTGRES_NAME_LENGTH
 }
 
-async fn psql(dir: &Path, config: &HubConfig, database: &str, sql: &str) -> Result<String, String> {
+/// `psql` on the Postgres of compose service `server`.
+pub(crate) async fn psql_on(
+    dir: &Path,
+    server: &str,
+    user: &str,
+    database: &str,
+    sql: &str,
+) -> Result<String, String> {
     let output = crate::engine_probe::engine()
         .async_command()
         .args([
             "compose",
             "exec",
             "-T",
-            DB_COMPOSE_SERVICE,
+            server,
             "psql",
             "-v",
             "ON_ERROR_STOP=1",
             "-U",
-            &config.db.postgres_user,
+            user,
             "-d",
             database,
             "-tAc",
@@ -874,6 +883,34 @@ async fn psql(dir: &Path, config: &HubConfig, database: &str, sql: &str) -> Resu
     }
 }
 
+/// Starts the graph server and waits for it, when one of `databases` lives there.
+async fn start_graph_server(
+    dir: &Path,
+    config: &HubConfig,
+    databases: &[String],
+    on_line: &(dyn Fn(ComposeLine) + Send + Sync),
+) -> Result<(), StartError> {
+    let server = crate::config::hub::GRAPH_DB_COMPOSE_SERVICE;
+    let Some(graph) = config.running_graph_db() else {
+        return Ok(());
+    };
+    if !databases
+        .iter()
+        .any(|d| config.database_server_of(d) == server)
+    {
+        return Ok(());
+    }
+    let up = ["compose", "up", "-d", "--no-deps", server]
+        .map(String::from)
+        .to_vec();
+    crate::compose::run_streamed(dir, up, on_line)
+        .await
+        .map_err(StartError::Compose)?;
+    crate::backup::wait_for_server(dir, server, &graph.postgres_user, "database", &|_| {})
+        .await
+        .map_err(|e| StartError::Compose(e.to_string()))
+}
+
 /// What the image's init script does for each database on a new cluster, for one database
 /// on an existing one: the role, the database, the grant, then the extensions.
 pub(crate) async fn ensure_database(
@@ -887,9 +924,12 @@ pub(crate) async fn ensure_database(
             "the database name `{database}` is not a plain identifier; create it by hand"
         )));
     }
-    let exists = psql(
+    let server = config.database_server_of(database);
+    let user = &config.db.postgres_user;
+    let exists = psql_on(
         dir,
-        config,
+        server,
+        user,
         "postgres",
         &format!("SELECT 1 FROM pg_database WHERE datname = '{database}'"),
     )
@@ -909,16 +949,17 @@ pub(crate) async fn ensure_database(
         format!("GRANT ALL PRIVILEGES ON DATABASE {database} TO {database}"),
     ];
     for sql in &steps {
-        psql(dir, config, "postgres", sql)
+        psql_on(dir, server, user, "postgres", sql)
             .await
             .map_err(|e| StartError::Compose(format!("creating the database {database}: {e}")))?;
     }
     // As the init script does, and as the superuser: none of them is `trusted`. A missing
     // one is the service's migration's to report, not a reason to stop here.
     for extension in ["cube", "vector", "postgis"] {
-        if let Err(error) = psql(
+        if let Err(error) = psql_on(
             dir,
-            config,
+            server,
+            user,
             database,
             &format!("CREATE EXTENSION IF NOT EXISTS {extension}"),
         )

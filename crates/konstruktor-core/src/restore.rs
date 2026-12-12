@@ -599,7 +599,7 @@ pub async fn plan(request: &RestoreRequest) -> Result<RestorePlan, RestoreError>
         extra_in_target,
         db,
     };
-    let (blocking, warnings) = judge(
+    let (mut blocking, warnings) = judge(
         &comparison,
         &available,
         &manifest,
@@ -618,6 +618,28 @@ pub async fn plan(request: &RestoreRequest) -> Result<RestorePlan, RestoreError>
         db,
     } = comparison;
 
+    // A prerelease's PGDATA opens only on its own build, which the majors cannot tell.
+    if request.restore_postgres && matches!(request.method, DbMethod::Raw) {
+        let backed = manifest
+            .postgres
+            .server_version
+            .as_deref()
+            .and_then(build_of);
+        let target = docker::image_pg_version(&config.db.image)
+            .await
+            .map(|v| v.split('-').next().unwrap_or(&v).replace('~', ""));
+        if let (Some(backed), Some(target)) = (backed, target) {
+            let prerelease =
+                |v: &str| v.contains("beta") || v.contains("rc") || v.contains("alpha");
+            if backed != target && (prerelease(&backed) || prerelease(&target)) {
+                blocking.push(format!(
+                    "a raw copy of PGDATA from Postgres {backed} cannot be started by Postgres \
+                     {target} — replay the dump instead"
+                ));
+            }
+        }
+    }
+
     Ok(RestorePlan {
         manifest,
         same_hub,
@@ -631,6 +653,14 @@ pub async fn plan(request: &RestoreRequest) -> Result<RestorePlan, RestoreError>
         blocking,
         warnings,
     })
+}
+
+/// The version word of `postgres --version` (`19beta3`, `19.0`).
+fn build_of(version: &str) -> Option<String> {
+    version
+        .split_whitespace()
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+        .map(str::to_string)
 }
 
 // --- the restore ------------------------------------------------------------------
@@ -740,6 +770,27 @@ pub async fn run(
                 backup::wait_for_database(dir, &config, "postgres", &forward).await?;
                 report.psql_errors =
                     replay_dump(dir, &config, &request.backup.join(DUMP_FILE), on_event).await?;
+                let graphs = request.backup.join(backup::GRAPH_DUMP_FILE);
+                if let (Some(graph), true) = (config.running_graph_db(), graphs.is_file()) {
+                    let server = crate::config::hub::GRAPH_DB_COMPOSE_SERVICE;
+                    backup::compose_streamed(
+                        dir,
+                        &["up", "-d", "--no-deps", server],
+                        "postgres",
+                        &forward,
+                    )
+                    .await?;
+                    backup::wait_for_server(
+                        dir,
+                        server,
+                        &graph.postgres_user,
+                        "postgres",
+                        &forward,
+                    )
+                    .await?;
+                    report.psql_errors +=
+                        replay_on(dir, server, &graph.postgres_user, &graphs, on_event).await?;
+                }
                 if report.psql_errors > 0 {
                     warnings.push(format!(
                         "psql reported {} error(s) while replaying the dump — see the log",
@@ -878,6 +929,23 @@ async fn replay_dump(
     dump: &Path,
     on_event: &(dyn Fn(RestoreEvent) + Send + Sync),
 ) -> Result<u32, RestoreError> {
+    replay_on(
+        dir,
+        DB_COMPOSE_SERVICE,
+        &config.db.postgres_user,
+        dump,
+        on_event,
+    )
+    .await
+}
+
+async fn replay_on(
+    dir: &Path,
+    server: &str,
+    user: &str,
+    dump: &Path,
+    on_event: &(dyn Fn(RestoreEvent) + Send + Sync),
+) -> Result<u32, RestoreError> {
     let io = |path: &Path, source: std::io::Error| RestoreError::Io {
         path: path.display().to_string(),
         source,
@@ -889,10 +957,10 @@ async fn replay_dump(
             "compose",
             "exec",
             "-T",
-            DB_COMPOSE_SERVICE,
+            server,
             "psql",
             "-U",
-            &config.db.postgres_user,
+            user,
             "-d",
             "postgres",
             "-v",

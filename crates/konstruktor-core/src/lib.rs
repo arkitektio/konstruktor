@@ -21,6 +21,7 @@ pub mod gateway_check;
 pub mod generate;
 pub mod generations;
 pub mod git;
+pub mod graphs;
 pub mod health;
 pub mod hosts;
 pub mod hubhealth;

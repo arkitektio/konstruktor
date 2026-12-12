@@ -721,6 +721,18 @@ pub async fn image_label(image: &str, label: &str) -> Option<String> {
 /// treat that as "could not tell", never as "compatible" — an image that does not say is
 /// not an image that agrees.
 pub async fn image_pg_major(image: &str) -> Option<u32> {
+    image_env(image, "PG_MAJOR")
+        .await
+        .and_then(|major| major.trim().parse::<u32>().ok())
+}
+
+/// The exact Postgres version an image would run (`PG_VERSION`: `19~beta3-1.pgdg13+1`).
+pub async fn image_pg_version(image: &str) -> Option<String> {
+    image_env(image, "PG_VERSION").await
+}
+
+async fn image_env(image: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
     let engine = engine_probe::engine();
     let output = run(
         engine.async_command().args(["image", "inspect", image]),
@@ -738,8 +750,8 @@ pub async fn image_pg_major(image: &str) -> Option<u32> {
         .as_array()?
         .iter()
         .filter_map(Value::as_str)
-        .find_map(|entry| entry.strip_prefix("PG_MAJOR="))
-        .and_then(|major| major.trim().parse::<u32>().ok())
+        .find_map(|entry| entry.strip_prefix(prefix.as_str()))
+        .map(str::to_string)
 }
 
 pub async fn restart_container(container_id: &str) -> Result<(), String> {

@@ -73,7 +73,7 @@ pub struct Needs {
     /// them by the name it gave. Left unsaid, one called `main`; empty for a service
     /// that keeps nothing in Postgres.
     #[serde(default = "main_database")]
-    pub databases: Vec<String>,
+    pub databases: Vec<DatabaseNeed>,
     /// The hub's Redis. Left unsaid, it needs it.
     #[serde(default = "yes")]
     pub redis: bool,
@@ -127,8 +127,96 @@ fn yes() -> bool {
     true
 }
 
-fn main_database() -> Vec<String> {
-    vec![crate::config::hub::MAIN_DATABASE.to_string()]
+fn main_database() -> Vec<DatabaseNeed> {
+    vec![crate::config::hub::MAIN_DATABASE.into()]
+}
+
+/// What a database may require of its server beyond the hub's default Postgres.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// SQL/PGQ (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE`): only on the graph server.
+    PropertyGraphs,
+}
+
+/// One database a service needs: said as its name, or as `{name, requires}` when it
+/// requires something of its server. Written back the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseNeed {
+    pub name: String,
+    pub requires: Vec<Capability>,
+}
+
+impl DatabaseNeed {
+    /// Whether it lives on the graph server.
+    pub fn needs_graphs(&self) -> bool {
+        self.requires.contains(&Capability::PropertyGraphs)
+    }
+}
+
+impl From<&str> for DatabaseNeed {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            requires: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for DatabaseNeed {
+    fn from(name: String) -> Self {
+        Self {
+            name,
+            requires: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq<&str> for DatabaseNeed {
+    fn eq(&self, other: &&str) -> bool {
+        self.requires.is_empty() && self.name == *other
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum DatabaseNeedSaid {
+    Name(String),
+    Detailed(DatabaseNeedDetailed),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseNeedDetailed {
+    name: String,
+    #[serde(default)]
+    requires: Vec<Capability>,
+}
+
+impl Serialize for DatabaseNeed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.requires.is_empty() {
+            DatabaseNeedSaid::Name(self.name.clone())
+        } else {
+            DatabaseNeedSaid::Detailed(DatabaseNeedDetailed {
+                name: self.name.clone(),
+                requires: self.requires.clone(),
+            })
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DatabaseNeed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match DatabaseNeedSaid::deserialize(deserializer)? {
+            DatabaseNeedSaid::Name(name) => name.into(),
+            DatabaseNeedSaid::Detailed(d) => Self {
+                name: d.name,
+                requires: d.requires,
+            },
+        })
+    }
 }
 
 impl Default for Needs {
@@ -1110,6 +1198,15 @@ pub async fn prepare_databases(
     crate::backup::wait_for_database(dir, config, "database", &|_| {})
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(graph) = config.running_graph_db() {
+        let server = crate::config::hub::GRAPH_DB_COMPOSE_SERVICE;
+        let up = ["compose", "up", "-d", server].map(String::from).to_vec();
+        crate::compose::run_streamed(dir, up, on_line).await?;
+        crate::backup::wait_for_server(dir, server, &graph.postgres_user, "database", &|_| {})
+            .await
+            .map_err(|error| error.to_string())?;
+        crate::graphs::move_to_graph_server(dir, config, &say).await?;
+    }
     // A hub on a mesh of its own: Lok makes the organization's tailnet and the hub's key
     // while it is prepared, so the mesh's control server answers first.
     if let Some(mesh) = config.running_local_mesh() {

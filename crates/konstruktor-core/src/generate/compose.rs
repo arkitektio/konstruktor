@@ -2,8 +2,9 @@ use serde_norway::{Mapping, Value};
 
 use crate::catalog::ServiceId;
 use crate::config::hub::{
-    HubConfig, LivekitBlock, PluginEngineBlock, RunsFrom, ServiceBlock, DB_COMPOSE_SERVICE,
-    LIVEKIT_INTERNAL_PORT, TAKT_SOCKET_DIR, TAKT_SOCKET_PATH, TAKT_SOCKET_VOLUME,
+    DbBlock, HubConfig, LivekitBlock, PluginEngineBlock, RunsFrom, ServiceBlock,
+    DB_COMPOSE_SERVICE, GRAPH_DB_COMPOSE_SERVICE, LIVEKIT_INTERNAL_PORT, TAKT_SOCKET_DIR,
+    TAKT_SOCKET_PATH, TAKT_SOCKET_VOLUME,
 };
 use crate::config::mesh::{
     MESH_ENV_FILE, MESH_SOCKET as TAILSCALE_SOCKET, MESH_SOCKET_DIR as TAILSCALE_SOCKET_DIR,
@@ -215,12 +216,16 @@ pub(crate) fn infrastructure(
 /// on a service that is not in the file is an error compose refuses the whole project
 /// over.
 fn dependencies(config: &HubConfig, service: &ServiceBlock) -> Value {
-    map(infrastructure(
+    let mut waits = infrastructure(
         config,
-        !service.databases.is_empty(),
+        !service.database_names_on(DB_COMPOSE_SERVICE).is_empty(),
         service.redis_config.is_some(),
         service.uses_datalayer(),
-    ))
+    );
+    if !service.graph_databases.is_empty() {
+        waits.insert(0, after(GRAPH_DB_COMPOSE_SERVICE, "service_healthy"));
+    }
+    map(waits)
 }
 
 /// How compose tells that the database takes connections: `pg_isready`, over TCP.
@@ -230,6 +235,10 @@ fn dependencies(config: &HubConfig, service: &ServiceBlock) -> Value {
 /// answers there before the real one is up; on the loopback address only the server that
 /// stays answers. Asked often, since everything else in the stack waits on it.
 fn database_healthcheck(config: &HubConfig) -> Value {
+    healthcheck_of(&config.db)
+}
+
+fn healthcheck_of(db: &DbBlock) -> Value {
     map(vec![
         (
             "test",
@@ -239,7 +248,7 @@ fn database_healthcheck(config: &HubConfig) -> Value {
                 s("-h"),
                 s("127.0.0.1"),
                 s("-U"),
-                s(&config.db.postgres_user),
+                s(&db.postgres_user),
             ]),
         ),
         ("interval", s("3s")),
@@ -583,7 +592,7 @@ pub fn build_compose(
     // these into SQL as they stand.
     let databases: Vec<String> = provisioned
         .iter()
-        .flat_map(|id| config.service(*id).database_names())
+        .flat_map(|id| config.service(*id).database_names_on(DB_COMPOSE_SERVICE))
         .chain(lok.map(|lok| lok.db.clone()))
         .chain(
             config
@@ -615,6 +624,44 @@ pub fn build_compose(
                         // JavaScript's `||` falls through on the empty string, so a blank
                         // mount means "use the named volume", not "mount nothing".
                         non_empty(config.db.mount.as_deref()).unwrap_or(&config.db.volume_name)
+                    ))]),
+                ),
+            ]),
+        );
+    }
+
+    // The graph server, only while a running service keeps a database on it.
+    let graph_databases: Vec<String> = provisioned
+        .iter()
+        .flat_map(|id| {
+            config
+                .service(*id)
+                .database_names_on(GRAPH_DB_COMPOSE_SERVICE)
+        })
+        .collect();
+    if let Some(graph) = config
+        .running_graph_db()
+        .filter(|_| !graph_databases.is_empty())
+    {
+        insert(
+            &mut services,
+            GRAPH_DB_COMPOSE_SERVICE,
+            map(vec![
+                ("image", s(&graph.image)),
+                (
+                    "environment",
+                    map(vec![
+                        ("POSTGRES_MULTIPLE_DATABASES", s(&graph_databases.join(","))),
+                        ("POSTGRES_PASSWORD", s(&graph.postgres_password)),
+                        ("POSTGRES_USER", s(&graph.postgres_user)),
+                    ]),
+                ),
+                ("healthcheck", healthcheck_of(graph)),
+                (
+                    "volumes",
+                    list(vec![s(&format!(
+                        "{}:/var/lib/postgresql/data",
+                        non_empty(graph.mount.as_deref()).unwrap_or(&graph.volume_name)
                     ))]),
                 ),
             ]),
@@ -1069,6 +1116,12 @@ pub fn build_compose(
     let mut volumes = Value::Mapping(Mapping::new());
     if non_empty(config.db.mount.as_deref()).is_none() {
         insert(&mut volumes, &config.db.volume_name, empty_map());
+    }
+    // Declared while the profile holds one, running or not: it may still hold rows.
+    if let Some(graph) = &config.graph_db {
+        if non_empty(graph.mount.as_deref()).is_none() {
+            insert(&mut volumes, &graph.volume_name, empty_map());
+        }
     }
     if non_empty(config.minio.mount.as_deref()).is_none() {
         insert(&mut volumes, &config.minio.volume_name, empty_map());

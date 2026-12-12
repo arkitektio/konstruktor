@@ -145,20 +145,29 @@ pub async fn check(
     }
 
     // --- 2. postgres ------------------------------------------------------------
-    let db_ready = pg_isready(dir, &config.db.postgres_user).await;
-    say(format!(
-        "Postgres {}",
-        if db_ready {
-            "accepts connections"
-        } else {
-            "is not accepting connections"
-        }
-    ));
-
     let mut results = Vec::new();
-    {
-        let state = last.get(DB_COMPOSE_SERVICE);
-        let restarts = seen_down.get(DB_COMPOSE_SERVICE).copied().unwrap_or(false);
+    let servers = std::iter::once((DB_COMPOSE_SERVICE, &config.db)).chain(
+        config
+            .running_graph_db()
+            .map(|graph| (crate::config::hub::GRAPH_DB_COMPOSE_SERVICE, graph)),
+    );
+    for (server, db) in servers {
+        let db_ready = pg_isready(dir, server, &db.postgres_user).await;
+        say(format!(
+            "{} {}",
+            if server == DB_COMPOSE_SERVICE {
+                "Postgres"
+            } else {
+                "The graph server"
+            },
+            if db_ready {
+                "accepts connections"
+            } else {
+                "is not accepting connections"
+            }
+        ));
+        let state = last.get(server);
+        let restarts = seen_down.get(server).copied().unwrap_or(false);
         let healthy = db_ready && !restarts;
         let detail = if !db_ready {
             "pg_isready did not succeed".to_string()
@@ -168,7 +177,7 @@ pub async fn check(
             "accepts connections".to_string()
         };
         let verdict = ServiceHealth {
-            service: DB_COMPOSE_SERVICE.into(),
+            service: server.into(),
             container_state: state.and_then(|c| c.state.clone()),
             restarts_seen: restarts,
             http_status: None,
@@ -177,7 +186,7 @@ pub async fn check(
             detail: detail.clone(),
         };
         on_event(HealthEvent::Checked {
-            service: DB_COMPOSE_SERVICE.into(),
+            service: server.into(),
             healthy,
             detail,
         });
@@ -365,18 +374,10 @@ async fn wait_for_http(client: &reqwest::Client, url: &str) -> Option<u16> {
     }
 }
 
-async fn pg_isready(dir: &Path, user: &str) -> bool {
+async fn pg_isready(dir: &Path, server: &str, user: &str) -> bool {
     engine_probe::engine()
         .async_command()
-        .args([
-            "compose",
-            "exec",
-            "-T",
-            DB_COMPOSE_SERVICE,
-            "pg_isready",
-            "-U",
-            user,
-        ])
+        .args(["compose", "exec", "-T", server, "pg_isready", "-U", user])
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

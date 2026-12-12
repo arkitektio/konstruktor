@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::{ServiceId, SERVICE_IDS};
 use crate::config::mesh::{build_mesh_block, MeshBlock, MeshOptions};
@@ -258,6 +258,10 @@ pub struct ServiceBlock {
     /// Empty for a service that keeps nothing in Postgres, and until its image is asked.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub databases: BTreeMap<String, String>,
+    /// Which of [`Self::databases`] live on the graph server ([`GRAPH_DB_COMPOSE_SERVICE`]),
+    /// by the service's name for them. Never narrowed: the rows stay where they are.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub graph_databases: BTreeSet<String>,
     pub debug: bool,
     pub enabled: bool,
     /// Where the code in the service's image came from and where it sits in it, as the
@@ -391,6 +395,24 @@ impl ServiceBlock {
             .unwrap_or(crate::contract::WORKSPACE)
     }
 
+    /// The compose service the database it asked for under `name` lives on.
+    pub fn database_server(&self, name: &str) -> &'static str {
+        if self.graph_databases.contains(name) {
+            GRAPH_DB_COMPOSE_SERVICE
+        } else {
+            DB_COMPOSE_SERVICE
+        }
+    }
+
+    /// What the hub calls each of its databases on `server` (a compose service).
+    pub fn database_names_on(&self, server: &str) -> Vec<String> {
+        self.databases
+            .iter()
+            .filter(|(name, _)| self.database_server(name) == server)
+            .map(|(_, database)| database.clone())
+            .collect()
+    }
+
     /// What the hub calls the database the service asked for under `name`, if it did.
     pub fn database(&self, name: &str) -> Option<&str> {
         self.databases.get(name).map(String::as_str)
@@ -428,9 +450,12 @@ impl ServiceBlock {
         self.health = Some(said.health_path())
             .filter(|path| *path != crate::health::HEALTH_PATH)
             .map(str::to_string);
-        for name in &needs.databases {
-            if let Ok(database) = database_name(&self.host, name) {
-                self.databases.entry(name.clone()).or_insert(database);
+        for need in &needs.databases {
+            if let Ok(database) = database_name(&self.host, &need.name) {
+                self.databases.entry(need.name.clone()).or_insert(database);
+                if need.needs_graphs() {
+                    self.graph_databases.insert(need.name.clone());
+                }
             }
         }
         self.redis_config = needs.redis.then(Kinded::local);
@@ -535,6 +560,14 @@ pub enum PublicTls {
 /// to containers has to use this one.
 pub const DB_COMPOSE_SERVICE: &str = "db";
 
+/// The graph server's compose service, and the host its databases are reached at.
+pub const GRAPH_DB_COMPOSE_SERVICE: &str = "db_graphs";
+
+/// The graph server's image: the last daten with SQL/PGQ (Postgres 19beta3, pgvector 0.8.6,
+/// PostGIS 3.6.4). Pinned: it never follows a channel, so no update moves it.
+pub const GRAPH_DB_IMAGE: &str =
+    "jhnnsrs/daten:1.2.0@sha256:5d00dc2000b833b9f9a7dea625d5d3516e9b5ee870f41c2381546040fcbaa043";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbBlock {
     pub enabled: bool,
@@ -545,6 +578,19 @@ pub struct DbBlock {
     pub postgres_password: String,
     pub postgres_user: String,
     pub volume_name: String,
+}
+
+impl DbBlock {
+    /// The graph server beside this one: its own image and data, the same credentials.
+    pub fn graph_server(&self) -> DbBlock {
+        DbBlock {
+            host: GRAPH_DB_COMPOSE_SERVICE.into(),
+            image: GRAPH_DB_IMAGE.into(),
+            mount: self.mount.as_ref().map(|_| "./db_graphs_data".into()),
+            volume_name: "db_graphs_data".into(),
+            ..self.clone()
+        }
+    }
 }
 
 /// The object storage. RustFS since `jhnnsrs/init` 2.0.0, which provisions it through `rc`
@@ -1334,6 +1380,10 @@ pub struct HubConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub schedules: BTreeMap<String, BTreeMap<String, crate::schedule::ScheduleChoice>>,
     pub db: DbBlock,
+    /// The graph server: Postgres with SQL/PGQ, for databases that require
+    /// `property_graphs`. Minted once a running service asks for one, then kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_db: Option<DbBlock>,
     pub default_service_grace_period_seconds: u32,
     pub device_id: Option<String>,
     pub domain: Option<String>,
@@ -1540,7 +1590,40 @@ impl HubConfig {
             self.livekit = Some(LivekitBlock::minted());
             changed = true;
         }
+        if self.graph_db.is_none()
+            && self
+                .enabled_services()
+                .into_iter()
+                .any(|id| !self.service(id).graph_databases.is_empty())
+        {
+            self.graph_db = Some(self.db.graph_server());
+            changed = true;
+        }
         changed
+    }
+
+    /// The compose service the database the hub calls `database` lives on.
+    pub fn database_server_of(&self, database: &str) -> &'static str {
+        self.service_ids()
+            .into_iter()
+            .map(|id| self.service(id))
+            .find_map(|block| {
+                block
+                    .databases
+                    .iter()
+                    .find(|(_, held)| held.as_str() == database)
+                    .map(|(name, _)| block.database_server(name))
+            })
+            .unwrap_or(DB_COMPOSE_SERVICE)
+    }
+
+    /// The graph server, when a running service keeps a database on it.
+    pub fn running_graph_db(&self) -> Option<&DbBlock> {
+        self.graph_db.as_ref().filter(|_| {
+            self.enabled_services()
+                .into_iter()
+                .any(|id| !self.service(id).graph_databases.is_empty())
+        })
     }
 
     /// Whether every database `said` asks for can be provided here, and why not otherwise:
@@ -1571,9 +1654,14 @@ impl HubConfig {
             let Some(description) = said.get(&block.host) else {
                 continue;
             };
-            let asked = &description.needs.databases;
-            for (at, name) in asked.iter().enumerate() {
-                if asked[..at].contains(name) {
+            let asked: Vec<&String> = description
+                .needs
+                .databases
+                .iter()
+                .map(|need| &need.name)
+                .collect();
+            for (at, name) in asked.iter().copied().enumerate() {
+                if asked[..at].contains(&name) {
                     return Err(InvalidDatabase::Twice {
                         service: block.host.clone(),
                         name: name.clone(),
@@ -1865,6 +1953,9 @@ impl HubConfig {
         }
 
         images.push((DB_COMPOSE_SERVICE.to_string(), self.db.image.clone()));
+        if let Some(graph) = self.running_graph_db() {
+            images.push((GRAPH_DB_COMPOSE_SERVICE.to_string(), graph.image.clone()));
+        }
         images.push((
             self.local_redis.host.clone(),
             self.local_redis.image.clone(),
@@ -2071,6 +2162,7 @@ fn build_service_block(id: ServiceId, mount_github: bool) -> ServiceBlock {
         allowed_hosts: vec!["*".to_string()],
         auth_config: Kinded::local(),
         databases: BTreeMap::new(),
+        graph_databases: BTreeSet::new(),
         debug: false,
         enabled: known.is_some_and(|known| known.default),
         source: None,
@@ -2477,6 +2569,7 @@ pub fn build_hub_config(options: &HubConfigOptions) -> HubConfig {
         csrf_trusted_origins: options.csrf_trusted_origins.clone(),
         scheduler: None,
         schedules: BTreeMap::new(),
+        graph_db: None,
         db: DbBlock {
             enabled: true,
             github_repo: "https://github.com/arkitektio/daten-server".into(),

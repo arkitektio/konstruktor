@@ -75,7 +75,20 @@ pub async fn run(args: InspectArgs, json: bool) -> Result<()> {
     let mut rows: Vec<(String, String)> = vec![
         ("registered as".into(), said.identifier.clone()),
         ("contract".into(), said.contract.to_string()),
-        ("databases".into(), listed(&said.needs.databases)),
+        (
+            "databases".into(),
+            listed(
+                &said
+                    .needs
+                    .databases
+                    .iter()
+                    .map(|need| match need.needs_graphs() {
+                        true => format!("{} (graph server)", need.name),
+                        false => need.name.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        ),
         (
             "wired to".into(),
             listed(

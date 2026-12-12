@@ -34,7 +34,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::catalog::ServiceId;
-use crate::config::hub::{storage_mode_of, HubConfig, StorageMode, DB_COMPOSE_SERVICE};
+use crate::config::hub::{
+    storage_mode_of, HubConfig, StorageMode, DB_COMPOSE_SERVICE, GRAPH_DB_COMPOSE_SERVICE,
+};
 use crate::credentials::{self, CREDENTIALS_FILENAME};
 use crate::profile::{self, HUB_CONFIG_FILENAME};
 use crate::{docker, engine_probe};
@@ -49,6 +51,8 @@ const DB_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where each part lands, relative to the backup folder.
 pub const DUMP_FILE: &str = "postgres/dump.sql";
+/// The graph server's dump, beside the main one; only in a backup of a hub that runs one.
+pub const GRAPH_DUMP_FILE: &str = "postgres/graphs.sql";
 pub const POSTGRES_DATA_DIR: &str = "postgres/data";
 pub const MINIO_DATA_DIR: &str = "minio/data";
 /// The tailnet node identity, when the hub is on a mesh.
@@ -410,6 +414,32 @@ pub async fn run(
     if !db_was_running {
         line(on_event, "dump", "Stopping the database again");
         compose_streamed(dir, &["stop", DB_COMPOSE_SERVICE], "dump", on_event).await?;
+    }
+    if config.graph_db.is_some() && config.running_graph_db().is_none() {
+        let warning = "the graph server is not part of this hub any more, so its data is \
+                       not in this backup"
+            .to_string();
+        line(on_event, "dump", &warning);
+        report.warnings.push(warning);
+    }
+    if let Some(graph) = config.running_graph_db() {
+        let server = GRAPH_DB_COMPOSE_SERVICE;
+        let was_running = service_running(dir, server).await?;
+        if !was_running {
+            compose_streamed(dir, &["up", "-d", "--no-deps", server], "dump", on_event).await?;
+        }
+        wait_for_server(dir, server, &graph.postgres_user, "dump", on_event).await?;
+        dump_server(
+            dir,
+            server,
+            &graph.postgres_user,
+            &out.join(GRAPH_DUMP_FILE),
+            on_event,
+        )
+        .await?;
+        if !was_running {
+            compose_streamed(dir, &["stop", server], "dump", on_event).await?;
+        }
     }
 
     // --- the raw copies -------------------------------------------------------
@@ -836,19 +866,29 @@ pub(crate) async fn wait_for_database(
     step: &str,
     on_event: &(dyn Fn(BackupEvent) + Send + Sync),
 ) -> Result<(), BackupError> {
+    wait_for_server(
+        dir,
+        DB_COMPOSE_SERVICE,
+        &config.db.postgres_user,
+        step,
+        on_event,
+    )
+    .await
+}
+
+/// Waits until the Postgres of compose service `server` accepts connections.
+pub(crate) async fn wait_for_server(
+    dir: &Path,
+    server: &str,
+    user: &str,
+    step: &str,
+    on_event: &(dyn Fn(BackupEvent) + Send + Sync),
+) -> Result<(), BackupError> {
     let started = Instant::now();
     let mut reported = false;
     loop {
         let ready = engine()
-            .args([
-                "compose",
-                "exec",
-                "-T",
-                DB_COMPOSE_SERVICE,
-                "pg_isready",
-                "-U",
-                &config.db.postgres_user,
-            ])
+            .args(["compose", "exec", "-T", server, "pg_isready", "-U", user])
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -886,6 +926,23 @@ async fn dump_database(
     into: &Path,
     on_event: &(dyn Fn(BackupEvent) + Send + Sync),
 ) -> Result<(), BackupError> {
+    dump_server(
+        dir,
+        DB_COMPOSE_SERVICE,
+        &config.db.postgres_user,
+        into,
+        on_event,
+    )
+    .await
+}
+
+async fn dump_server(
+    dir: &Path,
+    server: &str,
+    user: &str,
+    into: &Path,
+    on_event: &(dyn Fn(BackupEvent) + Send + Sync),
+) -> Result<(), BackupError> {
     let io = |path: &Path, source: std::io::Error| BackupError::Io {
         path: path.display().to_string(),
         source,
@@ -899,10 +956,10 @@ async fn dump_database(
             "compose",
             "exec",
             "-T",
-            DB_COMPOSE_SERVICE,
+            server,
             "pg_dumpall",
             "-U",
-            &config.db.postgres_user,
+            user,
             "--clean",
             "--if-exists",
         ])
