@@ -186,6 +186,11 @@ pub enum CapabilityKind {
     },
     /// The host's network stack.
     HostNetwork,
+    /// Anything outside the hub; `hosts` empty is any. Declared, not enforced.
+    Internet {
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
     /// One Linux capability added to the container.
     LinuxCapability { cap: String },
     /// Shared memory of at least `min` MB.
@@ -201,7 +206,9 @@ impl Capability {
             | CapabilityKind::HostNetwork
             | CapabilityKind::LinuxCapability { .. } => true,
             CapabilityKind::Folder { read_only, .. } => !read_only,
-            CapabilityKind::Device { .. } | CapabilityKind::SharedMemory { .. } => false,
+            CapabilityKind::Device { .. }
+            | CapabilityKind::Internet { .. }
+            | CapabilityKind::SharedMemory { .. } => false,
         }
     }
 
@@ -225,6 +232,13 @@ impl Capability {
             CapabilityKind::HostNetwork => {
                 "this machine's own network, instead of a network of its own".into()
             }
+            CapabilityKind::Internet { hosts } if hosts.is_empty() => {
+                "the internet (the app says so itself: not enforced)".into()
+            }
+            CapabilityKind::Internet { hosts } => format!(
+                "the internet: {} (the app says so itself: not enforced)",
+                hosts.join(", ")
+            ),
             CapabilityKind::LinuxCapability { cap } => {
                 format!("the Linux capability {cap}")
             }
@@ -700,6 +714,8 @@ pub fn build_app_compose(compose: &AppCompose<'_>) -> Value {
                 format!("{host}:{target}")
             })),
             CapabilityKind::HostNetwork => host_network = true,
+            // Every container reaches it already: there is nothing to add.
+            CapabilityKind::Internet { .. } => {}
             CapabilityKind::LinuxCapability { cap } => cap_add.push(s(cap)),
             CapabilityKind::SharedMemory { min } => shm_size = Some(*min),
         }
@@ -1631,6 +1647,19 @@ mod tests {
         };
         assert!(grant(&flavour, &answers).is_err());
         assert!(flavour.capabilities[0].gives_root());
+    }
+
+    #[test]
+    fn the_internet_is_named_to_the_person_and_needs_no_answer() {
+        let flavour = flavour(
+            serde_json::json!([{"kind": "internet", "name": "models", "hosts": ["huggingface.co"]}]),
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            flavour.capabilities[0].sentence(),
+            "the internet: huggingface.co (the app says so itself: not enforced)"
+        );
+        assert_eq!(grant(&flavour, &AttachAnswers::default()).unwrap().len(), 1);
     }
 
     #[test]
