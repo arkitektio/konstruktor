@@ -521,3 +521,35 @@ fn the_engine_asks_for_what_its_flavour_requires() {
     assert_eq!(scopes, ["openid", "rekuest_agent"]);
     assert_eq!(requirements[0].key, "rekuest");
 }
+
+/// Lok refuses the login of an engine that asks for more than its key was approved with, so
+/// an update must see it coming. `openid` is never part of what is approved.
+#[test]
+fn a_release_that_asks_for_more_than_was_approved_is_seen() {
+    let release: konstruktor_core::apps::Release = serde_json::from_value(serde_json::json!({
+        "manifest": {"identifier": "plugin_engine", "version": "4.1.0",
+                     "scopes": ["openid", "rekuest_agent", "lok_organizations"]},
+        "flavours": [
+            {"name": "vanilla", "image": "x@sha256:1",
+             "inspection": {"requirements": [
+                 {"key": "rekuest", "service": "live.arkitekt.rekuest"},
+                 {"key": "mikro", "service": "live.arkitekt.mikro"}]}}
+        ]
+    }))
+    .unwrap();
+    let mut engine = PluginEngineBlock::new("lab", DOCKER_SOCKET, None);
+    engine.scopes = vec!["rekuest_agent".into()];
+    engine.requirements = vec![konstruktor_core::connect::manifest::ClientRequirement {
+        key: "rekuest".into(),
+        service: "live.arkitekt.rekuest".into(),
+    }];
+    assert_eq!(
+        konstruktor_core::apps::plugin_engine_unapproved(&engine, &release),
+        ["lok_organizations", "live.arkitekt.mikro"]
+    );
+
+    let (scopes, requirements) =
+        konstruktor_core::apps::plugin_engine_asks(&release, &engine.image);
+    (engine.scopes, engine.requirements) = (scopes, requirements);
+    assert!(konstruktor_core::apps::plugin_engine_unapproved(&engine, &release).is_empty());
+}

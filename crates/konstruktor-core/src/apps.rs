@@ -320,6 +320,26 @@ pub fn plugin_engine_asks(release: &Release, image: &str) -> (Vec<String>, Vec<C
     (release.manifest.scopes.clone(), requirements)
 }
 
+/// What `release` asks for that the hub's engine was not approved with: its login is refused
+/// over any of it.
+pub fn plugin_engine_unapproved(
+    engine: &crate::config::hub::PluginEngineBlock,
+    release: &Release,
+) -> Vec<String> {
+    let (scopes, requirements) = plugin_engine_asks(release, &engine.image);
+    let (approved, services) = (engine.scopes(), engine.requirements());
+    scopes
+        .into_iter()
+        .filter(|scope| scope != "openid" && !approved.contains(scope))
+        .chain(
+            requirements
+                .into_iter()
+                .filter(|asked| !services.iter().any(|held| held.service == asked.service))
+                .map(|asked| asked.service),
+        )
+        .collect()
+}
+
 /// The tags of `repository`, from its registry.
 async fn tags(repository: &str) -> Result<Vec<String>, String> {
     crate::oci::Registry::new(repository)?.tags().await

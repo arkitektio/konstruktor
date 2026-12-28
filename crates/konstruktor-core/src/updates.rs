@@ -1258,6 +1258,27 @@ async fn container_networks(dir: &std::path::Path, service: &str) -> Vec<String>
         .unwrap_or_default()
 }
 
+/// Why the plugin engine a hub runs itself may not move: its new release asks for more than
+/// its key was approved with, and would be refused at every login. One attached beside a hub
+/// is accepted again with each release ([`crate::apps::update_app`]).
+async fn engine_asks_for_more(config: &HubConfig, service: &str) -> Option<String> {
+    let engine = config
+        .running_plugin_engine()
+        .filter(|engine| engine.host == service)?;
+    // Unread is no reason to hold it: the fetch below says what is wrong with the registry.
+    let (reference, release) = crate::apps::plugin_engine_release(&engine.image)
+        .await
+        .ok()?;
+    let more = crate::apps::plugin_engine_unapproved(engine, &release);
+    (!more.is_empty()).then(|| {
+        format!(
+            "{reference} asks for {}, which this hub's engine was not approved for: it could \
+             not log in. It stays on the release it runs.",
+            more.join(", ")
+        )
+    })
+}
+
 /// Applies an update: back up, record what is running and keep a copy of the files, fetch
 /// what each service's channel points at now, write those builds and the files, and only
 /// then recreate the services, record again, and check it all came back.
@@ -1553,6 +1574,14 @@ async fn apply_on(
         }
         // Held on the build it runs: not fetched, not recreated, and said.
         if let Some(reason) = crate::freeze::reason(&frozen, service) {
+            on_event(UpdateEvent::Refused {
+                service: service.clone(),
+                reason: reason.clone(),
+            });
+            report.refused.push((service.clone(), reason));
+            continue;
+        }
+        if let Some(reason) = engine_asks_for_more(&config, service).await {
             on_event(UpdateEvent::Refused {
                 service: service.clone(),
                 reason: reason.clone(),
